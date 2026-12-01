@@ -116,12 +116,12 @@ def test_covariance_matches_exact_ar1():
 
 
 @pytest.mark.filterwarnings("error")
-def test_replica_q_value_by_hand():
+def test_replica_p_value_by_hand():
     # replica central values 1 and -1 (mean 0), N_r = 2, N = 4, error 1: chi^2 = (2 + 2) / 4 = 1 with 1 dof,
-    # Q = erfc(1 / sqrt(2)); component 1 constant (error 0): NaN
+    # p = erfc(1 / sqrt(2)); component 1 constant (error 0): NaN
     replica_central_values = np.array([[1.0, 0.0], [-1.0, 0.0]])
-    q_value = gamma.replica_q_value(replica_central_values, np.array([2, 2]), np.array([1.0, 0.0]))
-    np.testing.assert_allclose(q_value, [0.31731050786291404, np.nan])
+    p_value = gamma.replica_p_value(replica_central_values, np.array([2, 2]), np.array([1.0, 0.0]))
+    np.testing.assert_allclose(p_value, [0.31731050786291404, np.nan])
 
 
 @pytest.mark.filterwarnings("error")

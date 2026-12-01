@@ -187,8 +187,12 @@ def fit_replicates(objective: Callable[[np.ndarray, np.ndarray], float], replica
 # Fit quality
 # ---------------------------------------------------------------------------
 
-def p_value(chi2_value: float, dof: int) -> float:
-    """Return the probability of a chi^2 of at least ``chi2_value`` with ``dof`` degrees of freedom."""
+def chi2_p_value(chi2_value: float, dof: int) -> float:
+    """Return the standard chi^2 upper-tail probability for ``chi2_value`` with ``dof`` degrees of freedom.
+
+    Asymptotically valid when the weight matrix equals the inverse data covariance; for general weight matrices
+    use ``generalized_chi2_p_value``.
+    """
     return float(stats.chi2.sf(chi2_value, dof))
 
 

@@ -551,7 +551,7 @@ class Variable:
                                        fluctuations=fluctuations,
                                        jackknife_replicates=jackknife_replicates,
                                        bootstrap_replicates=bootstrap_replicates, external_inputs=external_inputs)
-        return least_squares.LeastSquaresFit(fitted, chi2_value, dof, least_squares.p_value(chi2_value, dof),
+        return least_squares.LeastSquaresFit(fitted, chi2_value, dof, least_squares.chi2_p_value(chi2_value, dof),
                                              model, fit_range, self)
 
     # ---------------------------------------------------------------------------
@@ -744,12 +744,12 @@ class Variable:
                   components: Mapping[str, int | tuple[int, ...]] | Iterable[int | tuple[int, ...]] | None = None) -> None:
         """Print ensembles, configurations and replicas, then per component the central value, its bias-corrected
         value and the correction in units of the gamma error, the errors (gamma method at ``gamma_S``, jackknife at
-        ``jackknife_bin_size``, bootstrap), tau_int, window W and replica Q-value; columns without values are left
+        ``jackknife_bin_size``, bootstrap), tau_int, window W and replica p-value; columns without values are left
         out. ``gamma_S`` and ``jackknife_bin_size`` are as ``S`` in ``gamma_method`` and ``bin_size`` in
         ``jackknife_variance``; each applies to its own column only. The gamma and
         jackknife errors include the external inputs. With more than one source (ensemble or external input), a row
         follows for each source the component depends on, with its gamma and jackknife errors and their shares of
-        the total variance, for an ensemble also tau_int, W and replica Q-value. ``components`` lists the rows to show
+        the total variance, for an ensemble also tau_int, W and replica p-value. ``components`` lists the rows to show
         (ints or index tuples), default all; a dict names them, e.g. ``{"A": 0, "m": 1}``."""
         sizes = self._replica_sizes()
         shape = np.shape(self.central_value)
@@ -762,14 +762,14 @@ class Variable:
         print(f"{sizes_text or 'no configurations'}, shape {shape}{S_text}{bin_size_text}")
         result = None if self.fluctuations is None else self.gamma_method(gamma_S)
         corrected = bias_over_error = None
-        q_values = {}
+        p_values = {}
         if self.replica_central_values is not None and any(len(ensemble_sizes) > 1 for ensemble_sizes in sizes.values()):
             corrected = self.bias_corrected_value()
             if result is not None:
                 # constant component (error 0): NaN
                 bias_over_error = (self.central_value - corrected) / np.where(result.error == 0, np.nan, result.error)
                 row_ensembles = _row_ensembles(self.layout, "replica_central_values")
-                q_values = {name: gamma.replica_q_value(self.replica_central_values[row_ensembles == name],
+                p_values = {name: gamma.replica_p_value(self.replica_central_values[row_ensembles == name],
                                                         ensemble_sizes, result.ensemble_errors[name])
                             for name, ensemble_sizes in sizes.items() if len(ensemble_sizes) > 1}
         unpropagated = [name for name, external in self.external_inputs.items() if external.jacobian is None]
@@ -804,16 +804,16 @@ class Variable:
             return cells
 
         def diagnostics(name: str, index: tuple) -> list[str]:
-            """tau_int, W and replica Q-value of one ensemble."""
+            """tau_int, W and replica p-value of one ensemble."""
             return ["" if result is None else log.format_paren(result.tau_int[name][index].item(),
                                                                result.error_tau_int[name][index].item()),
                     "" if result is None else str(result.window[name][index]),
-                    f"{q_values[name][index]:.2f}" if name in q_values else ""]
+                    f"{p_values[name][index]:.2f}" if name in p_values else ""]
 
         rows = [["component", "source", "value", "corrected", "bias/σ",
                  *(f"{method}_error" + (" (variance share)" if multiple and method in source_errors else "")
                    for method in errors),
-                 "tau_int", "W", "replica Q"]]
+                 "tau_int", "W", "replica p"]]
         for label, index in _selected_components(shape, components):
             value_error = next(iter(errors.values()))[index].item() if errors else None
             rows.append([label, "total" if multiple else "",

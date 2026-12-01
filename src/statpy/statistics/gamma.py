@@ -397,12 +397,12 @@ def bias_corrected_value(central_value: np.ndarray, replica_central_values: np.n
     return (num_replicas * central_value - _replica_mean(replica_central_values, sizes)) / (num_replicas - 1)
 
 
-def replica_q_value(replica_central_values: np.ndarray, sizes: NDArray[np.integer], error: np.ndarray) -> np.ndarray:
-    """Wolff eqs. 27-28 per component: probability of a chi^2 of the replica estimates around their mean
-    ``Fbar`` at least as large as observed, ``chi^2 = sum_r N_r (F_r - Fbar)^2 / (N error^2)``. NaN for a
-    constant component (error 0)."""
+def replica_p_value(replica_central_values: np.ndarray, sizes: NDArray[np.integer], error: np.ndarray) -> np.ndarray:
+    """P-value for replica consistency per component (called ``Q`` in Wolff eqs. 27-28): probability of a chi^2
+    of the replica estimates around their mean ``Fbar`` at least as large as observed,
+    ``chi^2 = sum_r N_r (F_r - Fbar)^2 / (N error^2)``. NaN for a constant component (error 0)."""
     deviations = replica_central_values - _replica_mean(replica_central_values, sizes)
-    constant = error == 0    # constant: no fluctuations, Q undefined
+    constant = error == 0    # constant: no fluctuations, p undefined
     chi2 = np.tensordot(sizes, deviations**2, axes=1) / (np.sum(sizes) * np.where(constant, 1.0, error)**2)
     return np.where(constant, np.nan, stats.chi2.sf(chi2, len(sizes) - 1))
 
