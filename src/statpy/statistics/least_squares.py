@@ -12,11 +12,12 @@ import numpy as np
 from iminuit import Minuit
 from numba import njit
 from numba.core.registry import CPUDispatcher
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 from scipy import stats
 from scipy.linalg import cho_factor, cho_solve, cholesky
 
 from statpy.plot import legend_above, style_axes
+from statpy.statistics import gamma
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -101,29 +102,29 @@ def inverse_covariance(cov: np.ndarray, num_samples: int) -> tuple[np.ndarray | 
         return None, "not positive definite: non-positive or non-finite variance"
     scale = np.outer(sigma, sigma)
     try:
-        factor = cho_factor(cov / scale, lower=True)
+        cholesky_cov = cho_factor(cov / scale, lower=True)
     except np.linalg.LinAlgError:
         return None, "not positive definite"
-    return cho_solve(factor, np.eye(len(cov))) / scale, None
+    return cho_solve(cholesky_cov, np.eye(len(cov))) / scale, None
 
 
-def weight_factor(weight_matrix: ArrayLike) -> np.ndarray:
-    """Return upper-triangular ``factor`` with ``factor.T @ factor = weight_matrix``, so
-    ``(factor @ r) @ (factor @ r) = r @ weight_matrix @ r``."""
+def weight_cholesky(weight_matrix: ArrayLike) -> np.ndarray:
+    """Return upper-triangular Cholesky matrix ``U`` with ``U.T @ U = weight_matrix``, so
+    ``(U @ r) @ (U @ r) = r @ weight_matrix @ r``."""
     matrix = np.asarray(weight_matrix, dtype=float)
     if matrix.ndim != 2 or matrix.shape[0] != matrix.shape[1]:
-        raise ValueError(f"weight_factor: weight_matrix must be square, got shape {matrix.shape}")
+        raise ValueError(f"weight_cholesky: weight_matrix must be square, got shape {matrix.shape}")
     diagonal = np.diag(matrix)
     if not np.all(np.isfinite(matrix)) or not np.all(diagonal > 0):
-        raise ValueError("weight_factor: weight_matrix must be finite with a positive diagonal")
+        raise ValueError("weight_cholesky: weight_matrix must be finite with a positive diagonal")
     scale = np.sqrt(diagonal)
     normalized = matrix / np.outer(scale, scale)
     if np.max(np.abs(normalized - normalized.T), initial=0.0) > 1e-10:
-        raise ValueError("weight_factor: weight_matrix must be symmetric")
+        raise ValueError("weight_cholesky: weight_matrix must be symmetric")
     try:
         return cholesky(0.5 * (normalized + normalized.T), lower=False, check_finite=False) * scale
     except np.linalg.LinAlgError:
-        raise ValueError("weight_factor: weight_matrix must be positive definite") from None
+        raise ValueError("weight_cholesky: weight_matrix must be positive definite") from None
 
 
 # ---------------------------------------------------------------------------
@@ -132,10 +133,11 @@ def weight_factor(weight_matrix: ArrayLike) -> np.ndarray:
 
 @functools.cache
 def weighted_residual(model: Model) -> Residual:
-    """Return ``residual(parameters, y, x, factor) = factor @ (model(x, parameters) - y)``, compiled with numba for
-    a numba ``model``."""
-    def residual(parameters: np.ndarray, y: np.ndarray, x: np.ndarray, factor: np.ndarray) -> np.ndarray | jax.Array:
-        return factor @ (model(x, parameters) - y)
+    """Return ``residual(parameters, y, x, weight_cholesky) = weight_cholesky @ (model(x, parameters) - y)``,
+    compiled with numba for a numba ``model``."""
+    def residual(parameters: np.ndarray, y: np.ndarray, x: np.ndarray,
+                 weight_cholesky: np.ndarray) -> np.ndarray | jax.Array:
+        return weight_cholesky @ (model(x, parameters) - y)
     return njit(residual) if isinstance(model, CPUDispatcher) else residual
 
 
@@ -192,6 +194,56 @@ def p_value(chi2_value: float, dof: int) -> float:
 def aic(chi2_value: float, dof: int, num_parameters: int) -> float:
     """Return chi2 - dof + num_parameters, following arXiv:2211.03744."""
     return chi2_value - dof + num_parameters
+
+
+@jax.jit(static_argnums=0)
+def _residual_derivatives(residual: Residual, parameters: np.ndarray,
+                          *args: np.ndarray) -> tuple[jax.Array, jax.Array]:
+    """Return partial derivatives d residual / dp, shape (residuals, parameters), and d residual / dy, shape
+    (residuals, data points), compiled once per residual function and input shapes."""
+    return jax.jacfwd(residual, argnums=(0, 1))(parameters, *args)
+
+
+def residual_jacobian(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> np.ndarray:
+    """Return ``dr(p_hat(y), y) / dy`` (shape: residuals, data points) at ``parameters``: how the weighted
+    residuals at the best fit change when the data ``y`` (``args[0]``) fluctuate, evaluated at zero residual
+    (dropping ``r * d^2 r / dp^2``).
+
+    Computed as ``(I - Q Q^T) J_y`` with reduced QR ``d residual / dp = Q R`` and ``J_y = d residual / dy``.
+    For ``weighted_residual`` (``U^T U = W``), this is ``-(I - P) U`` with
+    ``J_r^T J_r = U^T (I - P) U = W - W J (J^T W J)^-1 J^T W`` (Bruno-Sommer arXiv:2209.14188).
+    """
+    parameter_jac, data_jac = _residual_derivatives(residual, parameters, *args)
+    q, _ = np.linalg.qr(np.asarray(parameter_jac), mode="reduced")
+    j_y = np.asarray(data_jac)
+    return j_y - q @ (q.T @ j_y)
+
+
+def expected_chi2(covariance: np.ndarray, residual_jac: np.ndarray) -> float:
+    """Return ``Tr(residual_jac @ covariance @ residual_jac.T)``, the Bruno-Sommer expected chi^2 for data
+    ``covariance`` and ``residual_jac`` from ``residual_jacobian``. For the gamma method, prefer
+    ``gamma_expected_chi2`` (one trace window per ensemble, rather than per-component rescaled covariance)."""
+    return float(np.sum((residual_jac @ covariance) * residual_jac))  # = np.trace(J @ C @ J.T)
+
+
+def gamma_expected_chi2(fluctuations: np.ndarray, residual_jac: np.ndarray, ensembles: NDArray[np.str_],
+                        monte_carlo_times: NDArray[np.integer], replicas: NDArray[np.integer],
+                        S: float | Mapping[str, float] = 1.5) -> float:
+    """Return the gamma-method Bruno-Sommer expected chi^2 (arXiv:2209.14188) for data ``fluctuations`` and
+    ``residual_jac`` from ``residual_jacobian``. Projects fluctuations first so the trace autocovariance
+    ``sum_k Gamma_{(J_r delta_y)_k}(t) = Tr(J_r^T J_r Gamma_y(t))`` uses one 1D Wolff window per ensemble."""
+    projected = fluctuations @ residual_jac.T
+    chi2_exp = 0.0
+    for name in np.unique(ensembles).tolist():
+        rows = ensembles == name
+        num_configurations = int(np.sum(rows))
+        gamma_trace = np.sum(gamma.autocovariance(projected[rows], monte_carlo_times[rows], replicas[rows]), axis=1)
+        if gamma_trace[0] == 0:
+            continue
+        tau_ints = gamma.integrated_autocorrelation_times(gamma_trace)
+        W = gamma.window(tau_ints, num_configurations, S.get(name, 1.5) if isinstance(S, Mapping) else S)
+        chi2_exp += float(gamma.variance(gamma_trace, tau_ints, W, num_configurations))
+    return chi2_exp
 
 
 # ---------------------------------------------------------------------------

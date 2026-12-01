@@ -47,11 +47,11 @@ def test_parameter_jacobian_matches_exact_reference_at_zero_residual():
     y = np.asarray(_jnp_model(T, TRUE_P))
     a = np.random.default_rng(0).normal(size=(len(T), len(T)))
     weight_matrix = a @ a.T + np.eye(len(T))
-    factor = least_squares.weight_factor(weight_matrix)
+    weight_cholesky = least_squares.weight_cholesky(weight_matrix)
     residual = least_squares.weighted_residual(_jnp_model)
     J = np.stack([np.exp(-TRUE_P[1] * T), -TRUE_P[0] * T * np.exp(-TRUE_P[1] * T)], axis=1)
     expected = np.linalg.solve(J.T @ weight_matrix @ J, J.T @ weight_matrix)
-    np.testing.assert_allclose(least_squares.parameter_jacobian(residual, TRUE_P, y, T, factor), expected,
+    np.testing.assert_allclose(least_squares.parameter_jacobian(residual, TRUE_P, y, T, weight_cholesky), expected,
                                rtol=1e-12)
 
 
