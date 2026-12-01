@@ -357,6 +357,17 @@ def error_of_error(error: np.ndarray, W: NDArray[np.integer], num_configurations
     return error * ((W + 0.5) / num_configurations)**.5
 
 
+def covariance(fluctuations: np.ndarray, monte_carlo_times: NDArray[np.integer], replicas: NDArray[np.integer],
+               W: int) -> np.ndarray:
+    """Covariance of the estimate from one ensemble, components flattened: ``C(W) (1 + (2W + 1) / N) / N`` with
+    ``C(W) = Gamma(0) + sum_{t=1}^{W} [Gamma(t) + Gamma(t)^T]``, Gamma the cross-covariance of all pairs of
+    components (sharp cutoff, not guaranteed positive semidefinite)."""
+    flat = fluctuations.reshape(len(fluctuations), -1)
+    gamma = cross_covariance(flat[:, :, None], flat[:, None, :], monte_carlo_times, replicas, max_lag=W, fft=False)
+    pos = np.sum(gamma[1:], axis=0)
+    return (gamma[0] + pos + pos.T) * _tau_int_bias_correction(W, len(flat)) / len(flat)
+
+
 def rescaled_covariance(fluctuations: np.ndarray, errors: np.ndarray) -> np.ndarray:
     """Covariance of the estimate from one ensemble, components flattened: the correlations of Gamma(0) of
     ``fluctuations`` scaled with the gamma-method ``errors`` per component (``core.rescale_covariance``)."""
@@ -369,7 +380,7 @@ def _at_window(values: np.ndarray, W: NDArray[np.integer]) -> np.ndarray:
     return np.take_along_axis(values, W[np.newaxis], axis=0)[0]
 
 
-def _tau_int_bias_correction(W: NDArray[np.integer], num_configurations: int) -> np.ndarray:
+def _tau_int_bias_correction(W: int | NDArray[np.integer], num_configurations: int) -> float | np.ndarray:
     """Factor ``1 + (2W+1)/N`` correcting the bias of ``tau_int(W)``, i.e. of ``C_F(W)`` (Wolff eq. 49)."""
     return 1 + (2 * W + 1) / num_configurations
 

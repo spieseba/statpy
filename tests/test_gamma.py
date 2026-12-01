@@ -100,6 +100,21 @@ def test_rescaled_covariance_matches_exact_ar1():
     np.testing.assert_allclose(gamma.rescaled_covariance(fluctuations, result.ensemble_errors["E"]), expected, rtol=rtol)
 
 
+def test_covariance_matches_exact_ar1():
+    # a = s + u, b = s + v with slow shared s (tau = 4) and white u, v (tau = 0.5):
+    # exact Cov(mean) = [[9, 8], [8, 9]] / N (correlation 8/9, where rescaled_covariance gives 1/2).
+    num_configurations = 100_000
+    s, u, v = ar1.generate_chains(np.array([4.0, 0.5, 0.5]), num_configurations, np.random.default_rng(1)).T
+    _, fluctuations = gamma.mean_and_fluctuations(np.stack([s + u, s + v], axis=1), np.ones(num_configurations))
+    times, replicas = np.arange(num_configurations), np.zeros(num_configurations, int)
+    result = gamma.error_analysis(fluctuations, np.full(num_configurations, "E"), times, replicas, 1.5)
+    W = int(np.max(result.window["E"]))
+    cov = gamma.covariance(fluctuations, times, replicas, W)
+    expected = np.array([[9.0, 8.0], [8.0, 9.0]]) / num_configurations
+    rtol = 3 * 2 * np.max(result.error_of_error / result.error)
+    np.testing.assert_allclose(cov, expected, rtol=rtol)
+
+
 @pytest.mark.filterwarnings("error")
 def test_replica_q_value_by_hand():
     # replica central values 1 and -1 (mean 0), N_r = 2, N = 4, error 1: chi^2 = (2 + 2) / 4 = 1 with 1 dof,

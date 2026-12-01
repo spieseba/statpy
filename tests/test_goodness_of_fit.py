@@ -41,27 +41,28 @@ def test_residual_jacobian_matches_bruno_sommer_matrix():
     residual = least_squares.weighted_residual(_jnp_model)
     y = np.asarray(_jnp_model(T, TRUE_P))
 
-    J_r = least_squares.residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(W))
+    J_r = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(W))
     expected = _bruno_sommer_matrix(W, _model_jacobian(T, TRUE_P))
 
-    assert J_r.shape == (n, n)
+    dof = n - len(TRUE_P)
+    assert J_r.shape == (dof, n)
     np.testing.assert_allclose(J_r.T @ J_r, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(least_squares.expected_chi2(C, J_r), np.trace(expected @ C), rtol=1e-12)
+    np.testing.assert_allclose(np.trace(J_r @ C @ J_r.T), np.trace(expected @ C), rtol=1e-12)
 
-    # Correlated fit (W = C^-1) gives expected chi^2 == dof
-    J_r_corr = least_squares.residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(np.linalg.inv(C)))
-    np.testing.assert_allclose(least_squares.expected_chi2(C, J_r_corr), n - len(TRUE_P), rtol=1e-12)
+    # Correlated fit (W = C^-1) gives projected covariance I_dof (trace == dof)
+    J_r_corr = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(np.linalg.inv(C)))
+    np.testing.assert_allclose(J_r_corr @ C @ J_r_corr.T, np.eye(dof), rtol=1e-12, atol=1e-12)
 
 
-def test_gamma_expected_chi2_matches_explicit_cross_covariance_trace():
-    """Projected-residual trace equals the naive Bruno-Sommer trace Tr(W^(1/2) (I - P) W^(1/2) Gamma_y(t))
-    at every lag, with identical window, tau_int and chi2_exp."""
+def test_gamma_residual_covariance_matches_explicit_cross_covariance():
+    """Projected residual covariance matches the naive full-space Bruno-Sommer cross-covariance in trace,
+    non-zero eigenvalues and error_chi2_exp across multiple ensembles, replicas and gaps."""
     rng = np.random.default_rng(1)
     n = len(T)
     W = _random_spd(rng, n)
     residual = least_squares.weighted_residual(_jnp_model)
     y = np.asarray(_jnp_model(T, TRUE_P))
-    J_r = least_squares.residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(W))
+    J_r = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(W))
     bruno_sommer = _bruno_sommer_matrix(W, _model_jacobian(T, TRUE_P))
 
     # Two ensembles: ens1 has two replicas with a gap; ens2 has one replica and different S
@@ -84,10 +85,12 @@ def test_gamma_expected_chi2_matches_explicit_cross_covariance_trace():
     replicas = np.concatenate([replicas1, replicas2])
     S = {"ens1": 1.5, "ens2": 2.0}
 
-    chi2_exp = least_squares.gamma_expected_chi2(fluctuations, J_r, ensembles, times, replicas, S=S)
+    cov, error_chi2_exp = least_squares.gamma_residual_covariance(fluctuations, J_r, ensembles, times, replicas, S=S)
 
-    # Naive Bruno-Sommer trace using the full n x n lag cross-covariance Gamma_y(t)
+    # Naive Bruno-Sommer covariance using the full n x n lag cross-covariance Gamma_y(t)
     expected_chi2_exp = 0.0
+    expected_var_chi2_exp = 0.0
+    C_y_total = np.zeros((n, n))
     for name, f_e, t_e, r_e in [("ens1", f1, times1, replicas1), ("ens2", f2, times2, replicas2)]:
         N_e = len(f_e)
         g_full = gamma.cross_covariance(f_e[:, :, None], f_e[:, None, :], t_e, r_e)
@@ -95,5 +98,46 @@ def test_gamma_expected_chi2_matches_explicit_cross_covariance_trace():
         tau_ints = gamma.integrated_autocorrelation_times(gamma_trace)
         W_e = int(gamma.window(tau_ints, N_e, S[name]))
         expected_chi2_exp += float(gamma.variance(gamma_trace, tau_ints, np.array(W_e), N_e))
+        pos = np.sum(g_full[1:W_e + 1], axis=0)
+        C_y_e = (1 + (2 * W_e + 1) / N_e) / N_e * (g_full[0] + pos + pos.T)
+        C_y_total += C_y_e
+        bc_e = bruno_sommer @ C_y_e
+        expected_var_chi2_exp += 2 * (2 * W_e + 1) / N_e * float(np.trace(bc_e @ bc_e))
 
-    np.testing.assert_allclose(chi2_exp, expected_chi2_exp, rtol=1e-12)
+    np.testing.assert_allclose(cov, cov.T, atol=1e-14)
+    np.testing.assert_allclose(np.trace(cov), expected_chi2_exp, rtol=1e-12)
+    np.testing.assert_allclose(error_chi2_exp, np.sqrt(expected_var_chi2_exp), rtol=1e-12)
+
+    full_evals = np.linalg.eigvals(bruno_sommer @ C_y_total)
+    np.testing.assert_allclose(full_evals.imag, 0.0, atol=1e-12)
+    order = np.argsort(np.abs(full_evals.real))
+    np.testing.assert_allclose(full_evals.real[order[:len(TRUE_P)]], 0.0, atol=1e-12)
+    np.testing.assert_allclose(np.linalg.eigvalsh(cov), np.sort(full_evals.real[order[len(TRUE_P):]]), rtol=1e-12)
+
+
+def test_gamma_residual_covariance_matches_gamma_error_analysis_for_dof_one():
+    """For dof = 1, gamma_residual_covariance matches gamma.error_analysis across multiple ensembles:
+    cov[0, 0] == error^2 and error_chi2_exp == 2 * error * error_of_error."""
+    rng = np.random.default_rng(2)
+    t = T[:3]  # 3 points, 2 parameters -> dof = 1
+    W = _random_spd(rng, len(t))
+    residual = least_squares.weighted_residual(_jnp_model)
+    y = np.asarray(_jnp_model(t, TRUE_P))
+    J_r = least_squares.projected_residual_jacobian(residual, TRUE_P, y, t, least_squares.weight_cholesky(W))
+    assert J_r.shape == (1, len(t))
+
+    f1 = ar1.generate_chains(np.array([2.0, 3.0, 1.5]), 400, rng)
+    f2 = ar1.generate_chains(np.array([1.0, 2.5, 4.0]), 300, rng)
+    f1 -= f1.mean(axis=0)
+    f2 -= f2.mean(axis=0)
+    fluctuations = np.concatenate([f1, f2])
+    ensembles = np.concatenate([np.full(len(f1), "ens1"), np.full(len(f2), "ens2")])
+    times = np.concatenate([np.arange(len(f1)), np.arange(len(f2))])
+    replicas = np.zeros(len(fluctuations), dtype=int)
+
+    cov, error_chi2_exp = least_squares.gamma_residual_covariance(fluctuations, J_r, ensembles, times, replicas)
+    ref = gamma.error_analysis((fluctuations @ J_r.T)[:, 0], ensembles, times, replicas, S=1.5)
+
+    assert cov.shape == (1, 1)
+    np.testing.assert_allclose(cov[0, 0], float(ref.error) ** 2, rtol=1e-12)
+    np.testing.assert_allclose(error_chi2_exp, 2 * float(ref.error) * float(ref.error_of_error), rtol=1e-12)

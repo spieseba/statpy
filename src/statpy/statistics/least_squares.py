@@ -204,46 +204,47 @@ def _residual_derivatives(residual: Residual, parameters: np.ndarray,
     return jax.jacfwd(residual, argnums=(0, 1))(parameters, *args)
 
 
-def residual_jacobian(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> np.ndarray:
-    """Return ``dr(p_hat(y), y) / dy`` (shape: residuals, data points) at ``parameters``: how the weighted
-    residuals at the best fit change when the data ``y`` (``args[0]``) fluctuate, evaluated at zero residual
+def projected_residual_jacobian(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> np.ndarray:
+    """Return ``Q_perp^T (d residual / dy)`` (shape: dof, data points) at ``parameters``: how the ``dof``
+    orthogonal residual modes at the best fit change when the data ``y`` (``args[0]``) fluctuate, at zero residual
     (dropping ``r * d^2 r / dp^2``).
 
-    Computed as ``(I - Q Q^T) J_y`` with reduced QR ``d residual / dp = Q R`` and ``J_y = d residual / dy``.
-    For ``weighted_residual`` (``U^T U = W``), this is ``-(I - P) U`` with
+    Computed from complete QR ``d residual / dp = [Q_parallel, Q_perp] R``. For ``weighted_residual`` (``U^T U = W``),
     ``J_r^T J_r = U^T (I - P) U = W - W J (J^T W J)^-1 J^T W`` (Bruno-Sommer arXiv:2209.14188).
     """
     parameter_jac, data_jac = _residual_derivatives(residual, parameters, *args)
-    q, _ = np.linalg.qr(np.asarray(parameter_jac), mode="reduced")
-    j_y = np.asarray(data_jac)
-    return j_y - q @ (q.T @ j_y)
+    j_p = np.asarray(parameter_jac)
+    q, _ = np.linalg.qr(j_p, mode="complete")
+    return q[:, j_p.shape[1]:].T @ np.asarray(data_jac)
 
 
-def expected_chi2(covariance: np.ndarray, residual_jac: np.ndarray) -> float:
-    """Return ``Tr(residual_jac @ covariance @ residual_jac.T)``, the Bruno-Sommer expected chi^2 for data
-    ``covariance`` and ``residual_jac`` from ``residual_jacobian``. For the gamma method, prefer
-    ``gamma_expected_chi2`` (one trace window per ensemble, rather than per-component rescaled covariance)."""
-    return float(np.sum((residual_jac @ covariance) * residual_jac))  # = np.trace(J @ C @ J.T)
-
-
-def gamma_expected_chi2(fluctuations: np.ndarray, residual_jac: np.ndarray, ensembles: NDArray[np.str_],
-                        monte_carlo_times: NDArray[np.integer], replicas: NDArray[np.integer],
-                        S: float | Mapping[str, float] = 1.5) -> float:
-    """Return the gamma-method Bruno-Sommer expected chi^2 (arXiv:2209.14188) for data ``fluctuations`` and
-    ``residual_jac`` from ``residual_jacobian``. Projects fluctuations first so the trace autocovariance
-    ``sum_k Gamma_{(J_r delta_y)_k}(t) = Tr(J_r^T J_r Gamma_y(t))`` uses one 1D Wolff window per ensemble."""
+def gamma_residual_covariance(fluctuations: np.ndarray, residual_jac: np.ndarray, ensembles: NDArray[np.str_],
+                              monte_carlo_times: NDArray[np.integer], replicas: NDArray[np.integer],
+                              S: float | Mapping[str, float] = 1.5) -> tuple[np.ndarray, float]:
+    """Return ``(covariance, error_chi2_exp)`` for the projected residuals ``fluctuations @ residual_jac.T``:
+    the ``(dof, dof)`` gamma-method covariance summed over ensembles (using one 1D trace window ``W_e`` per
+    ensemble), and the error ``sqrt(sum_e 2 (2 W_e + 1) / N_e * Tr(C_e^2))`` of ``chi2_exp = Tr(covariance)``
+    (Bruno-Sommer arXiv:2209.14188). ``residual_jac`` is from ``projected_residual_jacobian``."""
     projected = fluctuations @ residual_jac.T
-    chi2_exp = 0.0
+    dof = residual_jac.shape[0]
+    covariance = np.zeros((dof, dof))
+    variance_chi2_exp = 0.0
+    if dof == 0:
+        return covariance, 0.0
     for name in np.unique(ensembles).tolist():
         rows = ensembles == name
         num_configurations = int(np.sum(rows))
-        gamma_trace = np.sum(gamma.autocovariance(projected[rows], monte_carlo_times[rows], replicas[rows]), axis=1)
+        proj_e = projected[rows]
+        times_e, replicas_e = monte_carlo_times[rows], replicas[rows]
+        gamma_trace = np.sum(gamma.autocovariance(proj_e, times_e, replicas_e), axis=1)
         if gamma_trace[0] == 0:
             continue
         tau_ints = gamma.integrated_autocorrelation_times(gamma_trace)
-        W = gamma.window(tau_ints, num_configurations, S.get(name, 1.5) if isinstance(S, Mapping) else S)
-        chi2_exp += float(gamma.variance(gamma_trace, tau_ints, W, num_configurations))
-    return chi2_exp
+        W = int(gamma.window(tau_ints, num_configurations, S.get(name, 1.5) if isinstance(S, Mapping) else S))
+        c_e = gamma.covariance(proj_e, times_e, replicas_e, W)
+        covariance += c_e
+        variance_chi2_exp += 2 * (2 * W + 1) / num_configurations * float(np.sum(c_e ** 2))
+    return covariance, float(np.sqrt(variance_chi2_exp))
 
 
 # ---------------------------------------------------------------------------
