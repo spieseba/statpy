@@ -1,6 +1,8 @@
-"""Tests for Bruno-Sommer residual Jacobian and expected chi^2."""
+"""Tests for Bruno-Sommer residual Jacobian, expected chi^2 and generalized chi^2 p-value."""
 import jax.numpy as jnp
 import numpy as np
+import pytest
+from scipy import stats
 
 from statpy.simulation import ar1
 from statpy.statistics import gamma, least_squares
@@ -141,3 +143,55 @@ def test_gamma_residual_covariance_matches_gamma_error_analysis_for_dof_one():
     assert cov.shape == (1, 1)
     np.testing.assert_allclose(cov[0, 0], float(ref.error) ** 2, rtol=1e-12)
     np.testing.assert_allclose(error_chi2_exp, 2 * float(ref.error) * float(ref.error_of_error), rtol=1e-12)
+
+
+@pytest.mark.filterwarnings("error")
+def test_generalized_chi2_p_value_matches_chi2_sf():
+    """Single and equal eigenvalues (ignoring non-positive and numerical-noise eigenvalues) match stats.chi2.sf."""
+    np.testing.assert_allclose(least_squares.generalized_chi2_p_value(2.4, [1.5]), stats.chi2.sf(2.4 / 1.5, 1), rtol=1e-12)
+    lam_equal = [2.0, 2.0 + 1e-15, 2.0 - 1e-15, 0.0, -1e-3, 1e-14]
+    np.testing.assert_allclose(least_squares.generalized_chi2_p_value(7.0, lam_equal), stats.chi2.sf(7.0 / 2.0, 3), rtol=1e-12)
+
+
+@pytest.mark.filterwarnings("error")
+@pytest.mark.parametrize(("lam_pos", "xs"), [
+    (np.geomspace(0.05, 5.0, 12), [4.0, 10.0, 14.0, 27.0, 46.0]),  # 12 modes spanning 2 decades
+    (np.array([1.0, 0.01]), [0.01, 0.5, 2.5, 7.0]),                # slow-decaying m = 2 with 100:1 ratio
+])
+def test_generalized_chi2_p_value_matches_monte_carlo(lam_pos, xs):
+    """Imhof p-value matches high-statistics Monte Carlo tail frequencies (with negative and roundoff noise
+    eigenvalues dropped) and is invariant under rescaling."""
+    rng = np.random.default_rng(3)
+    lam = np.concatenate([lam_pos, [-0.02, 1e-14]])  # finite-window / roundoff noise dropped by generalized_chi2_p_value
+    num_samples = 1_000_000
+    samples = rng.standard_normal((num_samples, len(lam_pos))) ** 2 @ lam_pos
+    for x in xs:
+        p = least_squares.generalized_chi2_p_value(x, lam)
+        empirical = float(np.mean(samples >= x))
+        # 3 sigma of the binomial standard error sqrt(p (1 - p) / N) on the MC tail fraction
+        sigma = np.sqrt(p * (1.0 - p) / num_samples)
+        assert abs(empirical - p) < 3 * sigma
+    for scale in [1e-10, 1e10]:
+        np.testing.assert_allclose(
+            least_squares.generalized_chi2_p_value(xs[1] * scale, lam * scale),
+            least_squares.generalized_chi2_p_value(xs[1], lam),
+            rtol=1e-12,
+        )
+
+
+@pytest.mark.filterwarnings("error")
+def test_generalized_chi2_p_value_edge_cases():
+    """Boundary values (chi2 = 0, tiny chi2, empty/non-positive eigenvalues, extreme tail) and invalid inputs."""
+    assert least_squares.generalized_chi2_p_value(0.0, [1.0, 2.0]) == 1.0
+    assert least_squares.generalized_chi2_p_value(1e-8, [1.0, 2.0, 3.0, 4.0]) > 1.0 - 1e-6
+    assert np.isnan(least_squares.generalized_chi2_p_value(1.0, []))
+    assert np.isnan(least_squares.generalized_chi2_p_value(0.0, []))
+    assert np.isnan(least_squares.generalized_chi2_p_value(1.0, [-1.0, 0.0]))
+    assert 0.0 <= least_squares.generalized_chi2_p_value(200.0, [1.0, 2.0, 3.0, 4.0]) < 1e-9
+
+    for bad_chi2 in [-0.1, np.nan, np.inf]:
+        with pytest.raises(ValueError):
+            least_squares.generalized_chi2_p_value(bad_chi2, [1.0, 2.0])
+    for bad_lam in [np.eye(2), [1.0, np.nan], [1.0, np.inf]]:
+        with pytest.raises(ValueError):
+            least_squares.generalized_chi2_p_value(1.0, bad_lam)

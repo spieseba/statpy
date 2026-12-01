@@ -14,6 +14,7 @@ from numba import njit
 from numba.core.registry import CPUDispatcher
 from numpy.typing import ArrayLike, NDArray
 from scipy import stats
+from scipy.integrate import quad
 from scipy.linalg import cho_factor, cho_solve, cholesky
 
 from statpy.plot import legend_above, style_axes
@@ -245,6 +246,73 @@ def gamma_residual_covariance(fluctuations: np.ndarray, residual_jac: np.ndarray
         covariance += c_e
         variance_chi2_exp += 2 * (2 * W + 1) / num_configurations * float(np.sum(c_e ** 2))
     return covariance, float(np.sqrt(variance_chi2_exp))
+
+
+def generalized_chi2_p_value(chi2_value: float, eigenvalues: ArrayLike) -> float:
+    """Return the probability of ``sum_k lam_k Z_k^2 >= chi2_value`` for independent standard normals ``Z_k``,
+    using the integral (Imhof, Biometrika 48 (1961) 419-426):
+
+    ``1/2 + (1/pi) * int_0^inf sin(theta(u)) / (u * rho(u)) du``, with
+    ``theta(u) = (1/2) (sum_k arctan(lam_k u) - chi2_value u)`` and ``rho(u) = prod_k (1 + lam_k^2 u^2)^(1/4)``.
+
+    Drops eigenvalues at or below ``1e-12 * max(eigenvalues)`` (finite-window noise); returns ``NaN`` if
+    ``eigenvalues`` is empty or all non-positive.
+    """
+    eig_rtol = 1e-12
+    if not np.isfinite(chi2_value) or chi2_value < 0:
+        raise ValueError(f"generalized_chi2_p_value: chi2_value must be finite and non-negative, got {chi2_value}")
+    lam = np.asarray(eigenvalues, dtype=float)
+    if lam.ndim != 1 or not np.all(np.isfinite(lam)):
+        raise ValueError("generalized_chi2_p_value: eigenvalues must be a 1-D finite array")
+
+    max_lam = float(np.max(lam, initial=0.0))
+    if max_lam <= 0.0:
+        return np.nan
+    if chi2_value == 0:
+        return 1.0
+    lam = lam[lam > eig_rtol * max_lam]
+
+    # Equal eigenvalues (e.g. correlated fit): exact scaled chi^2
+    if np.allclose(lam, lam[0], rtol=eig_rtol, atol=0.0):
+        return float(stats.chi2.sf(chi2_value / np.mean(lam), len(lam)))
+
+    # Substitute v = scale * u so the integrand width is O(1)
+    scale = float(np.linalg.norm(lam))
+    integral = _imhof_integral(lam / scale, 0.5 * chi2_value / scale)
+    return float(np.clip(0.5 + integral / np.pi, 0.0, 1.0))
+
+
+def _imhof_integral(lam: np.ndarray, w: float) -> float:
+    """Return int_0^inf amp(u) sin(phi(u) - w u) du, phi = sum_k arctan(lam_k u) / 2, amp = 1 / (u rho(u))."""
+    quad_tol = 1e-12
+
+    def phase_amp(u: float) -> tuple[float, float]:
+        lu = lam * u
+        phi = 0.5 * float(np.sum(np.arctan(lu)))
+        amp = float(np.exp(-0.25 * np.sum(np.log1p(lu * lu))) / u)
+        return phi, amp
+
+    def integrand(u: float) -> float:
+        phi, amp = phase_amp(u)
+        return float(np.sin(phi - w * u) * amp)
+
+    def head_quad(f: Callable[[float], float], a: float, b: float) -> float:
+        return float(quad(f, a, b, epsabs=quad_tol, epsrel=quad_tol)[0])
+
+    def tail_quad(trig: Callable[[float], float], weight: Literal["cos", "sin"]) -> float:
+        def f(u: float) -> float:
+            phi, amp = phase_amp(u)
+            return float(trig(phi) * amp)
+        return float(quad(f, u0, np.inf, weight=weight, wvar=w, epsabs=quad_tol, limlst=200)[0])
+
+    # Head [0, u0], one half-period, no oscillation; integrate in s = log(u) above u = 1
+    u0 = np.pi / w
+    head = head_quad(integrand, 0.0, min(u0, 1.0))
+    if u0 > 1.0:
+        head += head_quad(lambda s: float(np.exp(s)) * integrand(float(np.exp(s))), 0.0, np.log(u0))
+
+    # Tail [u0, inf) by Fourier quadrature: sin(phi - w u) = sin(phi) cos(w u) - cos(phi) sin(w u)
+    return head + tail_quad(np.sin, "cos") - tail_quad(np.cos, "sin")
 
 
 # ---------------------------------------------------------------------------
