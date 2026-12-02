@@ -5,7 +5,8 @@ import pytest
 from scipy import stats
 
 from statpy.simulation import ar1
-from statpy.statistics import gamma, least_squares
+from statpy.statistics import bootstrap, gamma, least_squares
+from statpy.variable import Layout, Variable
 
 T = np.arange(8, dtype=float)
 TRUE_P = np.array([1.5, 0.3])
@@ -49,7 +50,7 @@ def test_residual_jacobian_matches_bruno_sommer_matrix():
     dof = n - len(TRUE_P)
     assert J_r.shape == (dof, n)
     np.testing.assert_allclose(J_r.T @ J_r, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(np.trace(J_r @ C @ J_r.T), np.trace(expected @ C), rtol=1e-12)
+    np.testing.assert_allclose(least_squares.expected_chi2(J_r @ C @ J_r.T), np.trace(expected @ C), rtol=1e-12)
 
     # Correlated fit (W = C^-1) gives projected covariance I_dof (trace == dof)
     J_r_corr = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(np.linalg.inv(C)))
@@ -146,11 +147,18 @@ def test_gamma_residual_covariance_matches_gamma_error_analysis_for_dof_one():
 
 
 @pytest.mark.filterwarnings("error")
-def test_generalized_chi2_p_value_matches_chi2_sf():
-    """Single and equal eigenvalues (ignoring non-positive and numerical-noise eigenvalues) match stats.chi2.sf."""
-    np.testing.assert_allclose(least_squares.generalized_chi2_p_value(2.4, [1.5]), stats.chi2.sf(2.4 / 1.5, 1), rtol=1e-12)
-    lam_equal = [2.0, 2.0 + 1e-15, 2.0 - 1e-15, 0.0, -1e-3, 1e-14]
-    np.testing.assert_allclose(least_squares.generalized_chi2_p_value(7.0, lam_equal), stats.chi2.sf(7.0 / 2.0, 3), rtol=1e-12)
+def test_expected_chi2_and_generalized_chi2_p_value_equal_eigenvalues():
+    """On a rotated covariance Q diag(lam) Q^T, expected_chi2 sums all eigenvalues (including negative noise)
+    while generalized_chi2_p_value drops non-positive/noise modes and matches stats.chi2.sf for equal modes."""
+    np.testing.assert_allclose(least_squares.generalized_chi2_p_value(2.4, [[1.5]]), stats.chi2.sf(2.4 / 1.5, 1), rtol=1e-12)
+    lam_equal = np.array([2.0, 2.0 + 1e-15, 2.0 - 1e-15, 0.0, -1e-3, 1e-14])
+    # Orthogonal rotation gives non-zero off-diagonal entries with the same eigenvalues lam_equal
+    q, _ = np.linalg.qr(np.random.default_rng(11).normal(size=(len(lam_equal), len(lam_equal))))
+    cov = q @ np.diag(lam_equal) @ q.T
+    # expected_chi2 keeps all modes (trace == sum of all eigenvalues, unbiased under window noise)
+    np.testing.assert_allclose(least_squares.expected_chi2(cov), np.sum(lam_equal), rtol=1e-12)
+    # generalized_chi2_p_value drops <= 1e-12 * max(lam), leaving the three lam = 2.0 modes
+    np.testing.assert_allclose(least_squares.generalized_chi2_p_value(7.0, cov), stats.chi2.sf(7.0 / 2.0, 3), rtol=1e-12)
 
 
 @pytest.mark.filterwarnings("error")
@@ -162,36 +170,80 @@ def test_generalized_chi2_p_value_matches_monte_carlo(lam_pos, xs):
     """Imhof p-value matches high-statistics Monte Carlo tail frequencies (with negative and roundoff noise
     eigenvalues dropped) and is invariant under rescaling."""
     rng = np.random.default_rng(3)
-    lam = np.concatenate([lam_pos, [-0.02, 1e-14]])  # finite-window / roundoff noise dropped by generalized_chi2_p_value
+    cov = np.diag(np.concatenate([lam_pos, [-0.02, 1e-14]]))  # finite-window / roundoff noise dropped
     num_samples = 1_000_000
     samples = rng.standard_normal((num_samples, len(lam_pos))) ** 2 @ lam_pos
     for x in xs:
-        p = least_squares.generalized_chi2_p_value(x, lam)
+        p = least_squares.generalized_chi2_p_value(x, cov)
         empirical = float(np.mean(samples >= x))
         # 3 sigma of the binomial standard error sqrt(p (1 - p) / N) on the MC tail fraction
         sigma = np.sqrt(p * (1.0 - p) / num_samples)
         assert abs(empirical - p) < 3 * sigma
     for scale in [1e-10, 1e10]:
         np.testing.assert_allclose(
-            least_squares.generalized_chi2_p_value(xs[1] * scale, lam * scale),
-            least_squares.generalized_chi2_p_value(xs[1], lam),
+            least_squares.generalized_chi2_p_value(xs[1] * scale, cov * scale),
+            least_squares.generalized_chi2_p_value(xs[1], cov),
             rtol=1e-12,
         )
 
 
 @pytest.mark.filterwarnings("error")
 def test_generalized_chi2_p_value_edge_cases():
-    """Boundary values (chi2 = 0, tiny chi2, empty/non-positive eigenvalues, extreme tail) and invalid inputs."""
-    assert least_squares.generalized_chi2_p_value(0.0, [1.0, 2.0]) == 1.0
-    assert least_squares.generalized_chi2_p_value(1e-8, [1.0, 2.0, 3.0, 4.0]) > 1.0 - 1e-6
-    assert np.isnan(least_squares.generalized_chi2_p_value(1.0, []))
-    assert np.isnan(least_squares.generalized_chi2_p_value(0.0, []))
-    assert np.isnan(least_squares.generalized_chi2_p_value(1.0, [-1.0, 0.0]))
-    assert 0.0 <= least_squares.generalized_chi2_p_value(200.0, [1.0, 2.0, 3.0, 4.0]) < 1e-9
+    """Boundary values (chi2 = 0, tiny chi2, empty/non-positive residual_cov, extreme tail) and invalid inputs."""
+    cov4 = np.diag([1.0, 2.0, 3.0, 4.0])
+    assert least_squares.expected_chi2(np.zeros((0, 0))) == 0.0
+    assert least_squares.generalized_chi2_p_value(0.0, np.diag([1.0, 2.0])) == 1.0
+    # Tiny chi2 > 0 gives u0 = pi / w >> 1, exercising the s = log(u) head quadrature (quad_tol = 1e-12)
+    np.testing.assert_allclose(least_squares.generalized_chi2_p_value(1e-8, cov4), 1.0, atol=1e-11)
+    assert np.isnan(least_squares.generalized_chi2_p_value(1.0, np.zeros((0, 0))))
+    assert np.isnan(least_squares.generalized_chi2_p_value(0.0, np.zeros((0, 0))))
+    assert np.isnan(least_squares.generalized_chi2_p_value(1.0, np.diag([-1.0, 0.0])))
+    assert 0.0 <= least_squares.generalized_chi2_p_value(200.0, cov4) < 1e-9
 
     for bad_chi2 in [-0.1, np.nan, np.inf]:
         with pytest.raises(ValueError):
-            least_squares.generalized_chi2_p_value(bad_chi2, [1.0, 2.0])
-    for bad_lam in [np.eye(2), [1.0, np.nan], [1.0, np.inf]]:
+            least_squares.generalized_chi2_p_value(bad_chi2, np.diag([1.0, 2.0]))
+    for bad_cov in [[1.0, 2.0], np.ones((2, 3)), [[1.0, 0.5], [0.0, 1.0]], np.diag([1.0, np.nan]), np.diag([1.0, np.inf])]:
         with pytest.raises(ValueError):
-            least_squares.generalized_chi2_p_value(1.0, bad_lam)
+            least_squares.expected_chi2(bad_cov)
+        with pytest.raises(ValueError):
+            least_squares.generalized_chi2_p_value(1.0, bad_cov)
+
+
+def test_goodness_of_fit():
+    """Correlated weights W = C^-1 give chi2_exp = dof and p_value = chi2_p_value; an external input adds
+    Tr(J_r C_ext J_r^T) to gamma and jackknife chi2_exp without changing error_chi2_exp."""
+    rng = np.random.default_rng(4)
+    fit_range = np.arange(2, len(T))
+    grid = np.ix_(fit_range, fit_range)
+    n_cfg = 120
+    obs = np.asarray(_jnp_model(T, TRUE_P)) + 0.01 * ar1.generate_chains(np.full(len(T), 1.5), n_cfg, rng)
+    mc = Variable.from_data(obs, Layout("ens", np.arange(n_cfg)),
+                            bootstrap.generate_bootstrap_indices(60, n_cfg, rng))
+
+    # W = C^-1 projects the data covariance onto I_dof, so chi2_exp == dof and p_value == chi2_p_value
+    for method, bin_size in (("jackknife", 4), ("bootstrap", 1)):
+        W_corr = np.linalg.inv(mc.total_covariance(method, bin_size=bin_size)[grid])
+        gof = mc.least_squares_fit(_jnp_model, fit_range, TRUE_P, weight_matrix=W_corr,
+                                   tolerance=1e-8).goodness_of_fit(method, bin_size=bin_size)
+        np.testing.assert_allclose(gof.chi2_exp, len(fit_range) - len(TRUE_P), rtol=1e-12)
+        np.testing.assert_allclose(gof.p_value, gof.chi2_p_value, rtol=1e-12)
+
+    # Identical central values isolate the external covariance C_ext in chi2_exp while error_chi2_exp stays statistical
+    C_ext = 1e-4 * _random_spd(rng, len(T))
+    ext_mean = 0.05 * rng.normal(size=len(T))
+    W = _random_spd(rng, len(fit_range))
+    fit_ext = Variable.derive(lambda d, e: d + e, mc,
+                              Variable.from_external("ext", ext_mean, C_ext, num_bootstraps=60)).least_squares_fit(
+        _jnp_model, fit_range, TRUE_P, weight_matrix=W, tolerance=1e-8)
+    fit_const = Variable.derive(lambda d: d + ext_mean, mc).least_squares_fit(
+        _jnp_model, fit_range, TRUE_P, weight_matrix=W, tolerance=1e-8)
+    J_r = least_squares.projected_residual_jacobian(
+        least_squares.weighted_residual(_jnp_model), fit_ext.parameters.central_value,
+        fit_ext.data.central_value[fit_range], fit_range, least_squares.weight_cholesky(W))
+    ext_trace = least_squares.expected_chi2(J_r @ C_ext[grid] @ J_r.T)
+    for method in ("gamma", "jackknife"):
+        np.testing.assert_allclose(fit_ext.goodness_of_fit(method).chi2_exp - fit_const.goodness_of_fit(method).chi2_exp,
+                                   ext_trace, rtol=1e-12)
+    np.testing.assert_allclose(fit_ext.goodness_of_fit("gamma").error_chi2_exp,
+                               fit_const.goodness_of_fit("gamma").error_chi2_exp, rtol=1e-12)

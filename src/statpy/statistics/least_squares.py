@@ -39,23 +39,67 @@ class HessianNotPositiveDefiniteError(Exception):
 
 
 @dataclass(frozen=True)
+class GoodnessOfFit:
+    """Bruno-Sommer expected chi^2 (arXiv:2209.14188), its gamma-method error (``NaN`` for jackknife and bootstrap),
+    generalized chi^2 p-value and standard chi^2(dof) p-value."""
+    chi2_exp: float
+    error_chi2_exp: float
+    p_value: float
+    chi2_p_value: float
+
+
+@dataclass(frozen=True)
 class LeastSquaresFit:
-    """Least-squares fit result: parameters as a Variable, goodness of fit, and the model, fit range and data."""
+    """Least-squares fit result: parameters as a Variable, chi^2 and degrees of freedom, and the model, fit range,
+    weight matrix and data."""
     parameters: Variable
     chi2: float
     dof: int
-    p_value: float
     model: Model
     fit_range: np.ndarray
+    weight_matrix: np.ndarray
     data: Variable
+
+    def goodness_of_fit(self, method: Literal["gamma", "jackknife", "bootstrap"] = "gamma",
+                        S: float | Mapping[str, float] = 1.5,
+                        bin_size: int | Mapping[str, int] = 1) -> GoodnessOfFit:
+        """Return the Bruno-Sommer expected chi^2, its error, the generalized chi^2 p-value and the standard
+        chi^2(dof) p-value, from the residual covariance of ``method`` ("gamma" at ``S``, "jackknife" at
+        ``bin_size`` or "bootstrap", including external inputs)."""
+        if method not in ("gamma", "jackknife", "bootstrap"):
+            raise ValueError(f"method must be gamma, jackknife or bootstrap, got {method!r}")
+        residual_jac = projected_residual_jacobian(
+            weighted_residual(self.model), self.parameters.central_value, self.data.central_value[self.fit_range],
+            self.fit_range, weight_cholesky(self.weight_matrix))
+        grid = np.ix_(self.fit_range, self.fit_range)
+        if method == "gamma":
+            if self.data.fluctuations is None:
+                raise ValueError("goodness_of_fit: variable has no fluctuations")
+            layout = self.data.layout
+            residual_cov, error_chi2_exp = gamma_residual_covariance(
+                self.data.fluctuations[:, self.fit_range], residual_jac, layout.ensembles,
+                layout.monte_carlo_times, layout.replicas, S)
+            if self.data.external_inputs:
+                residual_cov = residual_cov + residual_jac @ self.data.external_covariance()[grid] @ residual_jac.T
+        else:
+            residual_cov = residual_jac @ self.data.total_covariance(method, bin_size=bin_size)[grid] @ residual_jac.T
+            error_chi2_exp = np.nan
+        return GoodnessOfFit(
+            chi2_exp=expected_chi2(residual_cov),
+            error_chi2_exp=error_chi2_exp,
+            p_value=generalized_chi2_p_value(self.chi2, residual_cov),
+            chi2_p_value=chi2_p_value(self.chi2, self.dof),
+        )
 
     def summarize(self, gamma_S: float | Mapping[str, float] = 1.5, jackknife_bin_size: int | Mapping[str, int] = 1,
                   components: Mapping[str, int | tuple[int, ...]] | Iterable[int | tuple[int, ...]] | None = None) -> None:
         """Print the fit range, chi^2/dof and p-value, then
         ``parameters.summarize(gamma_S, jackknife_bin_size, components)``."""
-        runs = np.split(self.fit_range, np.flatnonzero(np.diff(self.fit_range) != 1) + 1)
-        print(f"fit range {', '.join(f'{run[0]}..{run[-1]}' for run in runs)} ({len(self.fit_range)} points), "
-              f"chi2/dof = {self.chi2:.3g}/{self.dof} = {self.chi2 / self.dof:.3g}, p-value = {self.p_value:.2f}")
+        intervals = np.split(self.fit_range, np.flatnonzero(np.diff(self.fit_range) != 1) + 1)
+        ranges = ", ".join(str(iv[0]) if len(iv) == 1 else f"{iv[0]}..{iv[-1]}" for iv in intervals)
+        print(f"fit range {ranges} ({len(self.fit_range)} points), "
+              f"chi2/dof = {self.chi2:.3g}/{self.dof} = {self.chi2 / self.dof:.3g}, "
+              f"p-value = {chi2_p_value(self.chi2, self.dof):.2f}")
         self.parameters.summarize(gamma_S, jackknife_bin_size, components)
 
     def plot(self, ax: Axes, error: Literal["gamma", "jackknife", "bootstrap"] = "gamma",
@@ -252,22 +296,37 @@ def gamma_residual_covariance(fluctuations: np.ndarray, residual_jac: np.ndarray
     return covariance, float(np.sqrt(variance_chi2_exp))
 
 
-def generalized_chi2_p_value(chi2_value: float, eigenvalues: ArrayLike) -> float:
-    """Return the probability of ``sum_k lam_k Z_k^2 >= chi2_value`` for independent standard normals ``Z_k``,
-    using the integral (Imhof, Biometrika 48 (1961) 419-426):
+def _check_residual_covariance(residual_cov: ArrayLike, caller: str) -> np.ndarray:
+    """Return symmetrized square 2-D finite ``residual_cov``, raising ``ValueError`` if invalid."""
+    cov = np.asarray(residual_cov, dtype=float)
+    if cov.ndim != 2 or cov.shape[0] != cov.shape[1] or not np.all(np.isfinite(cov)):
+        raise ValueError(f"{caller}: residual_cov must be a finite square 2-D array, got shape {cov.shape}")
+    scale = float(np.max(np.abs(cov), initial=0.0))
+    if scale > 0.0 and float(np.max(np.abs(cov - cov.T))) > 1e-10 * scale:
+        raise ValueError(f"{caller}: residual_cov must be symmetric")
+    return 0.5 * (cov + cov.T)
+
+
+def expected_chi2(residual_cov: ArrayLike) -> float:
+    """Return the Bruno-Sommer expected chi^2 ``Tr(residual_cov)`` (arXiv:2209.14188)."""
+    return float(np.trace(_check_residual_covariance(residual_cov, "expected_chi2")))
+
+
+def generalized_chi2_p_value(chi2_value: float, residual_cov: ArrayLike) -> float:
+    """Return the probability of ``sum_k lam_k Z_k^2 >= chi2_value`` for independent standard normals ``Z_k``
+    and eigenvalues ``lam_k`` of ``residual_cov``, using the integral (Imhof, Biometrika 48 (1961) 419-426):
 
     ``1/2 + (1/pi) * int_0^inf sin(theta(u)) / (u * rho(u)) du``, with
     ``theta(u) = (1/2) (sum_k arctan(lam_k u) - chi2_value u)`` and ``rho(u) = prod_k (1 + lam_k^2 u^2)^(1/4)``.
 
-    Drops eigenvalues at or below ``1e-12 * max(eigenvalues)`` (finite-window noise); returns ``NaN`` if
-    ``eigenvalues`` is empty or all non-positive.
+    Drops eigenvalues at or below ``1e-12 * max(lam)`` (finite-window noise); returns ``NaN`` if ``residual_cov``
+    is empty or has no positive eigenvalues.
     """
     eig_rtol = 1e-12
     if not np.isfinite(chi2_value) or chi2_value < 0:
         raise ValueError(f"generalized_chi2_p_value: chi2_value must be finite and non-negative, got {chi2_value}")
-    lam = np.asarray(eigenvalues, dtype=float)
-    if lam.ndim != 1 or not np.all(np.isfinite(lam)):
-        raise ValueError("generalized_chi2_p_value: eigenvalues must be a 1-D finite array")
+    cov = _check_residual_covariance(residual_cov, "generalized_chi2_p_value")
+    lam = np.linalg.eigvalsh(cov)
 
     max_lam = float(np.max(lam, initial=0.0))
     if max_lam <= 0.0:

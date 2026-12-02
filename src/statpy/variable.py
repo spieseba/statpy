@@ -166,7 +166,9 @@ class Variable:
                   if value is not None]
         lines.append(f"stored: {', '.join(stored) or 'central value only'}")
         if self.external_inputs:
-            lines.append(f"external inputs: {', '.join(self.external_inputs)}")
+            names = [name if external.jacobian is not None else f"{name} (no Jacobian)"
+                     for name, external in self.external_inputs.items()]
+            lines.append(f"external inputs: {', '.join(names)}")
         return "\n  ".join(lines)
 
     @classmethod
@@ -501,8 +503,9 @@ class Variable:
             if not np.all(variance > 0):
                 raise ValueError("least_squares_fit: non-positive jackknife variance on fit_range; pass weight_matrix")
             weight_matrix = np.diag(1.0 / variance)
-        if np.shape(weight_matrix) != (len(fit_range), len(fit_range)):
-            raise ValueError(f"least_squares_fit: weight_matrix has shape {np.shape(weight_matrix)}, "
+        weight_matrix = np.asarray(weight_matrix, dtype=float)
+        if weight_matrix.shape != (len(fit_range), len(fit_range)):
+            raise ValueError(f"least_squares_fit: weight_matrix has shape {weight_matrix.shape}, "
                              f"expected {(len(fit_range), len(fit_range))}")
         weight_cholesky = least_squares.weight_cholesky(weight_matrix)
 
@@ -551,8 +554,7 @@ class Variable:
                                        fluctuations=fluctuations,
                                        jackknife_replicates=jackknife_replicates,
                                        bootstrap_replicates=bootstrap_replicates, external_inputs=external_inputs)
-        return least_squares.LeastSquaresFit(fitted, chi2_value, dof, least_squares.chi2_p_value(chi2_value, dof),
-                                             model, fit_range, self)
+        return least_squares.LeastSquaresFit(fitted, chi2_value, dof, model, fit_range, weight_matrix, self)
 
     # ---------------------------------------------------------------------------
     # Error analysis
@@ -662,6 +664,19 @@ class Variable:
         return jacobians
 
     # --- Totals and error budget ---
+
+    @property
+    def total_error_methods(self) -> tuple[Literal["gamma", "jackknife", "bootstrap"], ...]:
+        """Error methods with stored inputs for ``total_variance``, ``total_covariance`` and ``goodness_of_fit``."""
+        methods: list[Literal["gamma", "jackknife", "bootstrap"]] = []
+        if all(external.jacobian is not None for external in self.external_inputs.values()):
+            if self.fluctuations is not None:
+                methods.append("gamma")
+            if self.jackknife_replicates is not None:
+                methods.append("jackknife")
+        if self.bootstrap_replicates is not None:
+            methods.append("bootstrap")
+        return tuple(methods)
 
     def total_variance(self, method: str = "gamma", S: float | Mapping[str, float] = 1.5,
                        bin_size: int | Mapping[str, int] = 1) -> np.ndarray:
