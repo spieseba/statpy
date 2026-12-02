@@ -101,7 +101,9 @@ def test_fit_of_a_constant_to_data_shifted_by_an_external_input():
     def model(t, parameters):
         return parameters[0] * jnp.ones(len(t))
 
-    parameters = shifted.least_squares_fit(model, np.arange(2, 6), [6.0]).parameters
+    fit_range = np.arange(2, 6)
+    W = np.diag(1.0 / shifted.jackknife_variance()[fit_range])
+    parameters = shifted.least_squares_fit(model, fit_range, [6.0], weight_matrix=W).parameters
 
     # the fitted constant is a weighted mean of the time slices 2 to 5, so it shifts by c[1] alone
     np.testing.assert_allclose(parameters.external_variances()["c"], C[1, 1], rtol=1e-10)

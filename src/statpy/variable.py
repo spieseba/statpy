@@ -478,16 +478,15 @@ class Variable:
     # ---------------------------------------------------------------------------
 
     def least_squares_fit(self, model: least_squares.Model, fit_range: ArrayLike, initial_parameters: ArrayLike, *,
-                          numba_model: least_squares.Model | None = None, weight_matrix: np.ndarray | None = None,
+                          weight_matrix: ArrayLike, numba_model: least_squares.Model | None = None,
                           tolerance: float = 1e-4, max_calls: int | None = None) -> least_squares.LeastSquaresFit:
         """Least-squares fit of the jnp function ``model(fit_range, parameters)``, e.g. from
-        ``statpy.qcd.correlator.models``, to the central value at the component indices ``fit_range``; refit each
-        replica central value and jackknife and bootstrap replicate present, starting from the central parameters,
-        with the same ``weight_matrix``.
+        ``statpy.qcd.correlator.models``, to the central value at the component indices ``fit_range`` with symmetric
+        positive-definite ``weight_matrix``; refit each replica central value and jackknife and bootstrap replicate
+        present, starting from the central parameters, with the same ``weight_matrix``.
 
         ``numba_model``, the same function in numba, e.g. from ``statpy.qcd.correlator.numba_models``, replaces
         ``model`` in the fits to speed them up. Fluctuations and external inputs are propagated with ``model``.
-        ``weight_matrix`` defaults to the inverse jackknife variance on ``fit_range``.
         Observations are not used. Returns a ``LeastSquaresFit``; its parameters have this variable's layout.
         ``tolerance`` is Migrad's; its default of 0.1 makes jackknife refits too small at large sample sizes.
         """
@@ -498,11 +497,6 @@ class Variable:
         dof = len(fit_range) - len(initial_parameters)
         if dof <= 0:
             raise ValueError(f"least_squares_fit: {len(fit_range)} points for {len(initial_parameters)} parameters, dof = {dof}")
-        if weight_matrix is None:
-            variance = self.jackknife_variance()[fit_range]
-            if not np.all(variance > 0):
-                raise ValueError("least_squares_fit: non-positive jackknife variance on fit_range; pass weight_matrix")
-            weight_matrix = np.diag(1.0 / variance)
         weight_matrix = np.asarray(weight_matrix, dtype=float)
         if weight_matrix.shape != (len(fit_range), len(fit_range)):
             raise ValueError(f"least_squares_fit: weight_matrix has shape {weight_matrix.shape}, "

@@ -33,7 +33,8 @@ def test_fit_recovers_parameters_of_central_value_and_replicates(numba_model):
         jackknife_replicates=np.array([_model(T, p) for p in jackknife_p]),
         bootstrap_replicates=np.array([_model(T, p) for p in bootstrap_p]),
     )
-    fit = v.least_squares_fit(_jnp_model, T, [1.0, 0.2], numba_model=numba_model, tolerance=1e-8)
+    fit = v.least_squares_fit(_jnp_model, T, [1.0, 0.2], weight_matrix=np.eye(len(T)), numba_model=numba_model,
+                              tolerance=1e-8)
     np.testing.assert_allclose(fit.parameters.central_value, TRUE_P, rtol=1e-5)
     assert fit.parameters.jackknife_replicates is not None and fit.parameters.bootstrap_replicates is not None
     np.testing.assert_allclose(fit.parameters.jackknife_replicates, jackknife_p, rtol=1e-5)
