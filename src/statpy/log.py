@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from time import perf_counter
 
 import numpy as np
@@ -46,3 +47,12 @@ def _paren(val: float, err: float, sig: int) -> str:
         decimals -= 1
         err_digits = round(err * 10 ** decimals)
     return f"{val:.{decimals}f}({err_digits})"
+
+
+def print_fields(fields: Mapping[str, str]) -> None:
+    """Print ``key  value`` lines with aligned values, followed by a blank line."""
+    width = max(map(len, fields), default=0)
+    for key, value in fields.items():
+        print(f"{key:<{width}}  {value}")
+    if fields:
+        print()

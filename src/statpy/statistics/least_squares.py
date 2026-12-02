@@ -17,6 +17,7 @@ from scipy import stats
 from scipy.integrate import quad
 from scipy.linalg import cho_factor, cho_solve, cholesky
 
+from statpy import log
 from statpy.plot import legend_above, style_axes
 from statpy.statistics import gamma
 
@@ -92,15 +93,27 @@ class LeastSquaresFit:
         )
 
     def summarize(self, gamma_S: float | Mapping[str, float] = 1.5, jackknife_bin_size: int | Mapping[str, int] = 1,
-                  components: Mapping[str, int | tuple[int, ...]] | Iterable[int | tuple[int, ...]] | None = None) -> None:
-        """Print the fit range, chi^2/dof and p-value, then
-        ``parameters.summarize(gamma_S, jackknife_bin_size, components)``."""
+                  components: Mapping[str, int | tuple[int, ...]] | Iterable[int | tuple[int, ...]] | None = None, *,
+                  method: Literal["gamma", "jackknife", "bootstrap"] | None = None) -> None:
+        """Print the fit range, Bruno-Sommer chi^2/chi2_exp and p-value, and standard chi^2/dof and p-value, then
+        ``parameters.summarize(gamma_S, jackknife_bin_size, components, method=method)``."""
+        fit_method = method if method is not None else next(iter(self.data.total_error_methods), None)
         intervals = np.split(self.fit_range, np.flatnonzero(np.diff(self.fit_range) != 1) + 1)
         ranges = ", ".join(str(iv[0]) if len(iv) == 1 else f"{iv[0]}..{iv[-1]}" for iv in intervals)
-        print(f"fit range {ranges} ({len(self.fit_range)} points), "
-              f"chi2/dof = {self.chi2:.3g}/{self.dof} = {self.chi2 / self.dof:.3g}, "
-              f"p-value = {chi2_p_value(self.chi2, self.dof):.2f}")
-        self.parameters.summarize(gamma_S, jackknife_bin_size, components)
+        n_pts, n_par = len(self.fit_range), np.size(self.parameters.central_value)
+        fields = {"fit range": f"{ranges} ({n_pts} point{'s' if n_pts != 1 else ''}); "
+                               f"{n_par} parameter{'s' if n_par != 1 else ''}"}
+        if fit_method is not None:
+            gof = self.goodness_of_fit(fit_method, S=gamma_S, bin_size=jackknife_bin_size)
+            exp_text = (log.format_paren(gof.chi2_exp, gof.error_chi2_exp)
+                        if np.isfinite(gof.error_chi2_exp) and gof.error_chi2_exp > 0 else f"{gof.chi2_exp:.3g}")
+            ratio = f" = {self.chi2 / gof.chi2_exp:.3g}" if gof.chi2_exp > 0 else ""
+            p_text = f", p = {gof.p_value:.2f}" if np.isfinite(gof.p_value) else ""
+            fields["chi2/chi2_exp"] = f"{self.chi2:.3g}/{exp_text}{ratio}{p_text} ({fit_method})"
+        fields["chi2/dof"] = (f"{self.chi2:.3g}/{self.dof} = {self.chi2 / self.dof:.3g}, "
+                              f"p = {chi2_p_value(self.chi2, self.dof):.2f}")
+        log.print_fields(fields)
+        self.parameters.summarize(gamma_S, jackknife_bin_size, components, method=method)
 
     def plot(self, ax: Axes, error: Literal["gamma", "jackknife", "bootstrap"] = "gamma",
              plot_range: ArrayLike | None = None) -> Axes:

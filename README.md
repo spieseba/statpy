@@ -48,9 +48,9 @@ x.summarize()
 ```
 
 ```text
-Ensemble-E: N = 100000, shape (), gamma S = 1.5
-value      gamma_error  jackknife_error  bootstrap_error  tau_int   W
-0.012(13)  0.013        0.0032           0.0034           8.31(40)  67
+Ensemble-E: N = 100000, gamma S = 1.5
+value (gamma)  σ_gamma  σ_jackknife  σ_bootstrap   tau_int   W
+    0.012(13)    0.013       0.0032       0.0034  8.31(40)  67
 ```
 
 The AR(1) chain has unit variance, so for a sufficiently long chain the expected error of its mean is `sqrt(2 tau / num_configs)` = 0.0126. The gamma method estimates it correctly (within margin of errors), and also estimates `tau_int` close to the exact value of 8. Jackknife and bootstrap ignore autocorrelations, so their errors are too small by roughly a factor of four.
@@ -76,25 +76,29 @@ for bin_size in (4, 16, 64, 128):
     binned = x.bin(bin_size, bootstrap_indices=bootstrap_indices)
     print(f"bin size {bin_size}:")
     binned.summarize()
+    print()
 ```
 
 ```text
 bin size 4:
-Ensemble-E: N = 25000, shape (), gamma S = 1.5
-value      gamma_error  jackknife_error  bootstrap_error  tau_int   W
-0.012(13)  0.013        0.0059           0.006            2.44(13)  19
+Ensemble-E: N = 25000, gamma S = 1.5
+value (gamma)  σ_gamma  σ_jackknife  σ_bootstrap   tau_int   W
+    0.012(13)    0.013       0.0059       0.0060  2.44(13)  19
+
 bin size 16:
-Ensemble-E: N = 6250, shape (), gamma S = 1.5
-value      gamma_error  jackknife_error  bootstrap_error  tau_int    W
-0.012(13)  0.013        0.0096           0.0094           0.927(60)  7
+Ensemble-E: N = 6250, gamma S = 1.5
+value (gamma)  σ_gamma  σ_jackknife  σ_bootstrap    tau_int  W
+    0.012(13)    0.013       0.0096       0.0094  0.927(60)  7
+
 bin size 64:
-Ensemble-E: N = 1562, shape (), gamma S = 1.5
-value      gamma_error  jackknife_error  bootstrap_error  tau_int    W
-0.012(14)  0.014        0.012            0.012            0.680(67)  4
+Ensemble-E: N = 1562, gamma S = 1.5
+value (gamma)  σ_gamma  σ_jackknife  σ_bootstrap    tau_int  W
+    0.012(14)    0.014        0.012        0.012  0.680(67)  4
+
 bin size 128:
-Ensemble-E: N = 781, shape (), gamma S = 1.5
-value      gamma_error  jackknife_error  bootstrap_error  tau_int    W
-0.012(14)  0.014        0.012            0.012            0.641(89)  4
+Ensemble-E: N = 781, gamma S = 1.5
+value (gamma)  σ_gamma  σ_jackknife  σ_bootstrap    tau_int  W
+    0.012(14)    0.014        0.012        0.012  0.641(89)  4
 ```
 
 Jackknife and bootstrap errors grow with the bin size and approach the expected 0.0126 at bin sizes well above `tau`. The gamma-method error stays about the same. `tau_int` is then understood in units of bins and approaches 1/2 because the bins become independent.
@@ -147,23 +151,29 @@ fig.savefig("effective_mass.png", dpi=150)
 We perform an uncorrelated fit of the correlator to `A exp(-m t)` with time slices 2 to 15 using the `least_squares_fit` method. The derivatives are computed automatically via autodiff:
 
 ```python
+fit_range = np.arange(2, 16)
+weight_matrix = np.diag(1.0 / correlator.gamma_method().error[fit_range] ** 2)
 fit = correlator.least_squares_fit(
     model=sp.qcd.correlator.models.exp(),
-    fit_range=np.arange(2, 16),
-    initial_parameters=np.array([2.0, 0.3])
+    fit_range=fit_range,
+    initial_parameters=np.array([2.0, 0.3]),
+    weight_matrix=weight_matrix,
 )
-fit.summarize(components={"A": 0, "m": 1}) 
+fit.summarize(components={"A": 0, "m": 1})
 ```
 
 ```text
-fit range 2..15 (14 points), chi2/dof = 1.08/12 = 0.0902, p-value = 1.00
+fit range      2..15 (14 points); 2 parameters
+chi2/chi2_exp  0.263/0.532(35) = 0.494, p = 0.71 (gamma)
+chi2/dof       0.263/12 = 0.0219, p = 1.00
+
 Ensemble-E: N = 6400, shape (2,), gamma S = 1.5
-component  value        gamma_error  jackknife_error  bootstrap_error  tau_int   W
-A          1.99988(28)  0.00028      0.00011          0.00011          2.99(31)  20
-m          0.30001(22)  0.00022      0.00011          0.0001           2.04(18)  14
+component  value (gamma)  σ_gamma  σ_jackknife  σ_bootstrap   tau_int   W
+A            1.99988(27)  0.00027      0.00011      0.00011  3.01(31)  20
+m            0.30001(22)  0.00022      0.00011      0.00010  2.04(18)  14
 ```
 
-The mass agrees with the true value 0.3 within its error. `chi2/dof` is well below 1 and the p-value close to 1, as usual for an uncorrelated fit to strongly correlated time slices.
+The mass agrees with the true value 0.3 within its error. Because this is an uncorrelated fit to strongly correlated time slices, the standard `chi2/dof` is far below 1 (`p = 1.00`). The expected chi-squared `chi2_exp` and corresponding generalized p-value (Bruno, Sommer, [arXiv:2209.14188](https://arxiv.org/abs/2209.14188)) account for the correlations and autocorrelations of the data (`chi2/chi2_exp = 0.494`, `p = 0.71`).
 
 As in Example 1, binning brings the jackknife error of `m` close to the gamma-method error. Delayed binning allows us to do this without repeating the fit:
 
@@ -200,12 +210,14 @@ result.summarize(jackknife_bin_size=32)
 ```
 
 ```text
-Ensemble-A: N = 40000; Ensemble-B: N = 40000, shape (), gamma S = 1.5, jackknife bin size = 32
-source      value        gamma_error (variance share)  jackknife_error (variance share)  tau_int    W
-total       0.75048(67)  0.00067 (100.0%)              0.00066 (100.0%)
-Ensemble-A               0.00053 (62.7%)               0.00053 (64.7%)                   0.988(29)  9
-Ensemble-B               0.00038 (32.2%)               0.00036 (30.2%)                   2.047(80)  17
-external Z               0.00015 (5.1%)                0.00015 (5.1%)
+Ensemble-A: N = 40000; Ensemble-B: N = 40000, gamma S = 1.5, jackknife bin size = 32
+value (gamma)  σ_gamma  σ_jackknife
+  0.75048(67)  0.00067      0.00066
+
+error budget  var % (gamma)  σ_gamma  σ_jackknife    tau_int   W
+Ensemble-A            62.7%  0.00053      0.00053  0.988(29)   9
+Ensemble-B            32.2%  0.00038      0.00036  2.047(80)  17
+[ext] Z                5.1%  0.00015      0.00015
 ```
 
 The jackknife errors are computed at bin size 32, where a bin-size study as in Example 1 shows that they no longer grow.
@@ -223,13 +235,15 @@ result.summarize(jackknife_bin_size=32)
 ```
 
 ```text
-Ensemble-A: N = 40000; Ensemble-B: N = 40000, shape (), gamma S = 1.5, jackknife bin size = 32
-source               value        gamma_error (variance share)  jackknife_error (variance share)  tau_int    W
-total                0.75048(70)  0.0007 (100.0%)               0.00069 (100.0%)
-Ensemble-A                        0.00053 (57.6%)               0.00053 (59.3%)                   0.988(29)  9
-Ensemble-B                        0.00038 (29.5%)               0.00036 (27.7%)                   2.047(80)  17
-external Z                        0.00015 (4.7%)                0.00015 (4.7%)
-external systematic               0.0002 (8.3%)                 0.0002 (8.3%)
+Ensemble-A: N = 40000; Ensemble-B: N = 40000, gamma S = 1.5, jackknife bin size = 32
+value (gamma)  σ_gamma  σ_jackknife
+  0.75048(70)  0.00070      0.00069
+
+error budget      var % (gamma)  σ_gamma  σ_jackknife    tau_int   W
+Ensemble-A                57.6%  0.00053      0.00053  0.988(29)   9
+Ensemble-B                29.5%  0.00038      0.00036  2.047(80)  17
+[ext] Z                    4.7%  0.00015      0.00015
+[ext] systematic           8.3%  0.00020      0.00020
 ```
 
 ### Example 4: real lattice data
@@ -238,5 +252,4 @@ A more involved example can be found in [caa-control-variates](https://github.co
 
 ## Planned features
 
-- Expected chi-squared for uncorrelated fits (Bruno, Sommer, [arXiv:2209.14188](https://arxiv.org/abs/2209.14188))
 - Exponential tail correction (Schaefer, Sommer, Virotta, [arXiv:1009.5228](https://arxiv.org/abs/1009.5228))

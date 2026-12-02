@@ -750,94 +750,103 @@ class Variable:
 
     def summarize(self, gamma_S: float | Mapping[str, float] = 1.5,
                   jackknife_bin_size: int | Mapping[str, int] = 1,
-                  components: Mapping[str, int | tuple[int, ...]] | Iterable[int | tuple[int, ...]] | None = None) -> None:
-        """Print ensembles, configurations and replicas, then per component the central value, its bias-corrected
-        value and the correction in units of the gamma error, the errors (gamma method at ``gamma_S``, jackknife at
-        ``jackknife_bin_size``, bootstrap), tau_int, window W and replica p-value; columns without values are left
-        out. ``gamma_S`` and ``jackknife_bin_size`` are as ``S`` in ``gamma_method`` and ``bin_size`` in
-        ``jackknife_variance``; each applies to its own column only. The gamma and
-        jackknife errors include the external inputs. With more than one source (ensemble or external input), a row
-        follows for each source the component depends on, with its gamma and jackknife errors and their shares of
-        the total variance, for an ensemble also tau_int, W and replica p-value. ``components`` lists the rows to show
-        (ints or index tuples), default all; a dict names them, e.g. ``{"A": 0, "m": 1}``."""
+                  components: Mapping[str, int | tuple[int, ...]] | Iterable[int | tuple[int, ...]] | None = None, *,
+                  method: Literal["gamma", "jackknife", "bootstrap"] | None = None) -> None:
+        """Print ensembles, configurations and settings, then per component the value(error), replica bias-corrected
+        value and correction in units of the statistical gamma error, total errors (``σ_gamma`` at ``gamma_S``,
+        ``σ_jackknife`` at ``jackknife_bin_size``, ``σ_bootstrap``), and single-ensemble ``tau_int``, ``W`` and
+        ``replica p``; columns without values are left out. ``method`` restricts the summary to one error method.
+        With more than one source (ensemble or external input), an ``error budget`` table follows with each source's
+        variance share, errors, and ensemble diagnostics. ``components`` selects or names rows, e.g. ``{"A": 0}``."""
+        stored = {"gamma": self.fluctuations, "jackknife": self.jackknife_replicates,
+                  "bootstrap": self.bootstrap_replicates}
+        if method is not None and method not in stored:
+            raise ValueError(f"method must be gamma, jackknife or bootstrap, got {method!r}")
+        if method is not None and stored[method] is None:
+            raise ValueError(f"summarize: variable has no {method} data")
         sizes = self._replica_sizes()
         shape = np.shape(self.central_value)
-        sizes_text = "; ".join(f"{name}: N = {np.sum(ensemble_sizes)}"
-                               + (f" = {' + '.join(map(str, ensemble_sizes))}" if len(ensemble_sizes) > 1 else "")
-                               for name, ensemble_sizes in sizes.items())
-        S_text = "" if self.fluctuations is None else f", gamma S = {gamma_S}"
-        bin_size_text = ("" if self.jackknife_replicates is None or jackknife_bin_size == 1
-                         else f", jackknife bin size = {jackknife_bin_size}")
-        print(f"{sizes_text or 'no configurations'}, shape {shape}{S_text}{bin_size_text}")
-        result = None if self.fluctuations is None else self.gamma_method(gamma_S)
+        active = ("gamma", "jackknife", "bootstrap") if method is None else (method,)
+        result = self.gamma_method(gamma_S) if "gamma" in active and self.fluctuations is not None else None
+        unpropagated = [name for name, external in self.external_inputs.items() if external.jacobian is None]
+        external_errors = ({} if unpropagated or method == "bootstrap"
+                           else {f"[ext] {name}": np.asarray(np.sqrt(var))
+                                 for name, var in self.external_variances().items()})
+        source_errors = {}
+        if result is not None:
+            source_errors["gamma"] = _merge_sources(result.ensemble_errors, external_errors)
+        if "jackknife" in active and self.jackknife_replicates is not None:
+            source_errors["jackknife"] = _merge_sources(self._jackknife_errors(jackknife_bin_size), external_errors)
+        errors = {m: np.sqrt(sum(map(np.square, s.values()), np.zeros(shape))) for m, s in source_errors.items()}
+        if "bootstrap" in active and self.bootstrap_replicates is not None:
+            errors["bootstrap"] = np.sqrt(self.bootstrap_variance())
+        complete = self.total_error_methods
+        primary = method if method in errors else next((m for m in complete if m in errors), next(iter(errors), None))
+
+        header_parts = ["; ".join(f"{name}: N = {np.sum(n)}" + (f" = {' + '.join(map(str, n))}" if len(n) > 1 else "")
+                                  for name, n in sizes.items()) or "no configurations"]
+        if shape:
+            header_parts.append(f"shape {shape}")
+        if sizes and result is not None:
+            header_parts.append(f"gamma S = {_setting_text(gamma_S, sizes, 1.5)}")
+        bin_text = _setting_text(jackknife_bin_size, sizes, 1, omit_default=True)
+        if sizes and "jackknife" in source_errors and bin_text:
+            header_parts.append(f"jackknife bin size = {bin_text}")
+        print(", ".join(header_parts))
+        if unpropagated and source_errors:
+            print(f"gamma and jackknife errors are statistical only (no Jacobian for {', '.join(unpropagated)})")
+
         corrected = bias_over_error = None
         p_values = {}
-        if self.replica_central_values is not None and any(len(ensemble_sizes) > 1 for ensemble_sizes in sizes.values()):
+        if self.replica_central_values is not None and any(len(n) > 1 for n in sizes.values()):
             corrected = self.bias_corrected_value()
             if result is not None:
                 # constant component (error 0): NaN
                 bias_over_error = (self.central_value - corrected) / np.where(result.error == 0, np.nan, result.error)
                 row_ensembles = _row_ensembles(self.layout, "replica_central_values")
                 p_values = {name: gamma.replica_p_value(self.replica_central_values[row_ensembles == name],
-                                                        ensemble_sizes, result.ensemble_errors[name])
-                            for name, ensemble_sizes in sizes.items() if len(ensemble_sizes) > 1}
-        unpropagated = [name for name, external in self.external_inputs.items() if external.jacobian is None]
-        if unpropagated:
-            print(f"gamma and jackknife errors without the external inputs {', '.join(unpropagated)} (no Jacobian)")
-        external_errors = {} if unpropagated else self._external_errors()
-        # error from each source, for the methods that have it
-        source_errors = {}
-        if result is not None:
-            source_errors["gamma"] = _merge_sources(result.ensemble_errors, external_errors)
-        if self.jackknife_replicates is not None:
-            source_errors["jackknife"] = _merge_sources(self._jackknife_errors(jackknife_bin_size), external_errors)
-        # total error of each available method
-        errors = {method: np.sqrt(sum(map(np.square, sources.values()), np.zeros(shape)))
-                  for method, sources in source_errors.items()}
-        if self.bootstrap_replicates is not None:
-            errors["bootstrap"] = np.sqrt(self.bootstrap_variance())
-        multiple = len(sizes) + len(external_errors) > 1
-
-        def error_cells(index: tuple, source: str | None = None) -> list[str]:
-            """Error of each method, total or from ``source``; with multiple sources and its share of the total
-            variance in percent."""
-            cells = []
-            for method, total in errors.items():
-                error = total if source is None else source_errors.get(method, {}).get(source)
-                if error is None:
-                    cells.append("")
-                elif multiple and method in source_errors and total[index] != 0:
-                    cells.append(f"{error[index]:.2g} ({100 * (error[index] / total[index])**2:.1f}%)")
-                else:
-                    cells.append(f"{error[index]:.2g}")
-            return cells
+                                                        n, result.ensemble_errors[name])
+                            for name, n in sizes.items() if len(n) > 1}
 
         def diagnostics(name: str, index: tuple) -> list[str]:
             """tau_int, W and replica p-value of one ensemble."""
-            return ["" if result is None else log.format_paren(result.tau_int[name][index].item(),
-                                                               result.error_tau_int[name][index].item()),
-                    "" if result is None else str(result.window[name][index]),
-                    f"{p_values[name][index]:.2f}" if name in p_values else ""]
+            if result is None or name not in result.ensemble_errors:
+                return ["", "", ""]
+            return [log.format_paren(result.tau_int[name][index].item(), result.error_tau_int[name][index].item()),
+                    str(result.window[name][index]), f"{p_values[name][index]:.2f}" if name in p_values else ""]
 
-        rows = [["component", "source", "value", "corrected", "bias/σ",
-                 *(f"{method}_error" + (" (variance share)" if multiple and method in source_errors else "")
-                   for method in errors),
-                 "tau_int", "W", "replica p"]]
+        multiple = len(sizes) + len(external_errors) > 1
+        single_ens = next(iter(sizes)) if len(sizes) == 1 and not multiple else ""
+        stat_tag = ", stat" if unpropagated and primary in source_errors else ""
+        value_col = f"value ({primary}{stat_tag})" if primary else "value"
+        budget_primary = primary if primary in source_errors else next(iter(source_errors), None)
+        share_col = f"var % ({budget_primary})" if len(source_errors) > 1 else "var %"
+        rows = [["component", value_col, "corrected", "bias/σ_stat",
+                 *(f"σ_{m}" for m in errors), "tau_int", "W", "replica p"]]
+        budget = [["error budget", share_col, *(f"σ_{m}" for m in source_errors), "tau_int", "W", "replica p"]]
         for label, index in _selected_components(shape, components):
-            value_error = next(iter(errors.values()))[index].item() if errors else None
-            rows.append([label, "total" if multiple else "",
-                         _with_error(self.central_value[index].item(), value_error),
+            value_error = errors[primary][index].item() if primary else None
+            rows.append([label, _with_error(self.central_value[index].item(), value_error),
                          "" if corrected is None else _with_error(corrected[index].item(), value_error),
                          "" if bias_over_error is None else f"{bias_over_error[index]:.2f}",
-                         *error_cells(index),
-                         *(diagnostics(next(iter(sizes)), index) if len(sizes) == 1 and not multiple else [""] * 3)])
-            for source in (*sizes, *external_errors) if multiple else ():
-                # no row for a source with variance shares below 0.05%: the component does not depend on it
-                if any(method_errors[source][index]**2 > 5e-4 * errors[method][index]**2
-                       for method, method_errors in source_errors.items()):
-                    rows.append(["", source, "", "", "", *error_cells(index, source),
-                                 *(diagnostics(source, index) if source in sizes else [""] * 3)])
+                         *(_error_text(err[index].item()) for err in errors.values()),
+                         *diagnostics(single_ens, index)])
+            # no row for a source with variance shares below 0.05%: the component does not depend on it
+            shown = [src for src in (*sizes, *external_errors) if multiple and any(
+                     by_src[src][index]**2 > 5e-4 * errors[m][index]**2 for m, by_src in source_errors.items())]
+            if shown and budget_primary is not None:
+                if label:
+                    budget.append([label] + [""] * (len(budget[0]) - 1))
+                total = errors[budget_primary][index].item()
+                for src in shown:
+                    share = f"{100 * (source_errors[budget_primary][src][index].item() / total)**2:.1f}%" if total else ""
+                    budget.append([("  " if label else "") + src, share,
+                                   *(_error_text(by_src[src][index].item()) for by_src in source_errors.values()),
+                                   *diagnostics(src, index)])
         _print_table(rows)
+        if len(budget) > 1:
+            print()
+            _print_table(budget)
 
     # ---------------------------------------------------------------------------
     # Plots
@@ -904,13 +913,28 @@ def _with_error(value: float, error: float | None) -> str:
     return f"{value:.6g}" if error is None else log.format_paren(value, error)
 
 
+def _error_text(error: float) -> str:
+    """``error`` formatted to two significant digits, keeping trailing zeros."""
+    return f"{error:#.2g}".rstrip(".")
+
+
+def _setting_text(setting: float | Mapping[str, float] | Mapping[str, int], sizes: Mapping[str, np.ndarray],
+                  default: float, *, omit_default: bool = False) -> str:
+    """Format a scalar or per-ensemble ``setting`` for the ``sizes`` ensembles."""
+    if not isinstance(setting, Mapping):
+        return "" if omit_default and setting == default else str(setting)
+    resolved = {name: setting.get(name, default) for name in sizes}
+    if omit_default and all(val == default for val in resolved.values()):
+        return ""
+    return ", ".join(f"{name}: {val}" for name, val in resolved.items())
+
+
 def _print_table(rows: list[list[str]]) -> None:
-    """Print ``rows`` (the first is the header) in aligned columns, without the columns that have no values."""
+    """Print ``rows`` (the first is the header): left-align label col 0, right-align numeric cols, drop empty cols."""
     columns = [i for i in range(len(rows[0])) if any(row[i] for row in rows[1:])]
-    rows = [[row[i] for i in columns] for row in rows]
-    widths = [max(len(row[i]) for row in rows) for i in range(len(rows[0]))]
+    widths = {i: max(len(row[i]) for row in rows) for i in columns}
     for row in rows:
-        print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
+        print("  ".join(row[i].ljust(widths[i]) if i == 0 else row[i].rjust(widths[i]) for i in columns).rstrip())
 
 
 def _row_ensembles(layout: Layout, field: str) -> np.ndarray:
