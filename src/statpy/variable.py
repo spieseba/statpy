@@ -473,6 +473,33 @@ class Variable:
         layout = Layout(ensemble, np.arange(num_bins), replicas=replicas, weights=bin_weights)
         return type(self).from_data(observations, layout, bootstrap_indices)
 
+    def select_methods(self, *methods: Literal["gamma", "jackknife", "bootstrap"]) -> Self:
+        """Return a variable with the same layout and central value and only the given error ``methods`` (subset of
+        ``"gamma"``, ``"jackknife"``, ``"bootstrap"``; none keeps the central value only).
+
+        ``"gamma"`` keeps ``fluctuations`` and ``replica_central_values``; ``"jackknife"`` and ``"bootstrap"`` keep
+        their replicates; ``external_inputs`` are kept when ``"gamma"`` or ``"jackknife"`` is selected (bootstrap
+        replicates already include them). ``observations`` are dropped. Raises ``ValueError`` if a requested method
+        is unknown or absent on this variable.
+        """
+        stored = {"gamma": self.fluctuations, "jackknife": self.jackknife_replicates,
+                  "bootstrap": self.bootstrap_replicates}
+        for method in methods:
+            if method not in stored:
+                raise ValueError(f"method must be gamma, jackknife or bootstrap, got {method!r}")
+            if stored[method] is None:
+                raise ValueError(f"select_methods: variable has no {method} data")
+        keep = set(methods)
+        return type(self).from_results(
+            layout=self.layout,
+            central_value=self.central_value,
+            replica_central_values=self.replica_central_values if "gamma" in keep else None,
+            fluctuations=self.fluctuations if "gamma" in keep else None,
+            jackknife_replicates=self.jackknife_replicates if "jackknife" in keep else None,
+            bootstrap_replicates=self.bootstrap_replicates if "bootstrap" in keep else None,
+            external_inputs=self.external_inputs if keep & {"gamma", "jackknife"} else None,
+        )
+
     # ---------------------------------------------------------------------------
     # Fits
     # ---------------------------------------------------------------------------

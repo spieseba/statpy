@@ -83,7 +83,7 @@ def test_fit_fluctuations_match_exact_error_and_tau_int():
     nu_own = ar1.generate_chains(np.full(len(T), tau_own), num_configurations, rng)
     data = Variable.from_data(np.asarray(_jnp_model(T, TRUE_P)) + c * (nu_shared + nu_own), Layout("test", np.arange(num_configurations)))
     # without jackknife replicates: no refits
-    v = Variable.from_results(layout=data.layout, central_value=data.central_value, fluctuations=data.fluctuations)
+    v = data.select_methods("gamma")
     fit_range = T[2:]
     weight_matrix = np.diag(1 / c[fit_range] ** 2)
     fit = v.least_squares_fit(_jnp_model, fit_range, TRUE_P, weight_matrix=weight_matrix, tolerance=1e-8)

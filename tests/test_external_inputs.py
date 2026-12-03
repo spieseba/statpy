@@ -1,5 +1,7 @@
 """Tests for external inputs: variables without configurations, propagation of their covariance."""
 
+import warnings
+
 import jax.numpy as jnp
 import numpy as np
 
@@ -164,3 +166,28 @@ def test_given_bootstrap_replicates_set_the_mean_and_the_covariance():
     np.testing.assert_allclose(c.central_value, np.mean(samples, axis=0), rtol=1e-14)
     # for a linear function the linear propagation of the sample covariance equals the bootstrap covariance
     np.testing.assert_allclose(z.external_covariance(), z.bootstrap_covariance(), rtol=1e-10)
+
+
+def test_select_methods_preserves_selected_total_variances_without_warnings():
+    rng = np.random.default_rng(11)
+    x = 5.0 + ar1.generate_chains(np.array([1.0, 4.0]), 300, rng)
+    y = 3.0 + ar1.generate_chains(np.array([2.0, 2.0]), 300, rng)
+    layout = Layout("A", np.arange(len(x)))
+    indices = rng.integers(0, len(x), (50, len(x)))
+    data = Variable.from_data(x, layout, indices)
+    other = Variable.from_data(y, layout, indices)
+    c = Variable.from_external("c", 2.0, [[0.09]], num_bootstraps=50)
+    z = Variable.derive(lambda x, c: x * c, data, c)
+    jk_only = Variable.from_results(layout=layout, central_value=other.central_value,
+                                    jackknife_replicates=other.jackknife_replicates)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        product = Variable.derive(lambda a, b: a * b, z.select_methods("jackknife"), jk_only)
+        boot_exp = Variable.derive(jnp.exp, z.select_methods("bootstrap"))
+
+    expected = Variable.derive(lambda a, b: a * b, z, other)
+    np.testing.assert_allclose(product.total_variance("jackknife"), expected.total_variance("jackknife"), rtol=1e-12)
+    assert z.select_methods("bootstrap").external_inputs == {}
+    np.testing.assert_allclose(boot_exp.total_variance("bootstrap"),
+                               Variable.derive(jnp.exp, z).total_variance("bootstrap"), rtol=1e-12)
