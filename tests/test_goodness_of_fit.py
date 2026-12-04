@@ -50,11 +50,15 @@ def test_residual_jacobian_matches_bruno_sommer_matrix():
     dof = n - len(TRUE_P)
     assert J_r.shape == (dof, n)
     np.testing.assert_allclose(J_r.T @ J_r, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(least_squares.expected_chi2(J_r @ C @ J_r.T), np.trace(expected @ C), rtol=1e-12)
+    mc_matrix = expected @ C
+    np.testing.assert_allclose(least_squares.expected_chi2(J_r @ C @ J_r.T), np.trace(mc_matrix), rtol=1e-12)
+    np.testing.assert_allclose(least_squares.chi2_std(J_r @ C @ J_r.T),
+                               np.sqrt(2.0 * np.trace(mc_matrix @ mc_matrix)), rtol=1e-12)
 
-    # Correlated fit (W = C^-1) gives projected covariance I_dof (trace == dof)
+    # Correlated fit (W = C^-1) gives projected covariance I_dof (trace == dof, std == sqrt(2 dof))
     J_r_corr = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(np.linalg.inv(C)))
     np.testing.assert_allclose(J_r_corr @ C @ J_r_corr.T, np.eye(dof), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(least_squares.chi2_std(J_r_corr @ C @ J_r_corr.T), np.sqrt(2.0 * dof), rtol=1e-12)
 
 
 def test_gamma_residual_covariance_matches_explicit_cross_covariance():
@@ -155,8 +159,9 @@ def test_expected_chi2_and_generalized_chi2_p_value_equal_eigenvalues():
     # Orthogonal rotation gives non-zero off-diagonal entries with the same eigenvalues lam_equal
     q, _ = np.linalg.qr(np.random.default_rng(11).normal(size=(len(lam_equal), len(lam_equal))))
     cov = q @ np.diag(lam_equal) @ q.T
-    # expected_chi2 keeps all modes (trace == sum of all eigenvalues, unbiased under window noise)
+    # expected_chi2 and chi2_std keep all modes on rotated covariance Q diag(lam) Q^T
     np.testing.assert_allclose(least_squares.expected_chi2(cov), np.sum(lam_equal), rtol=1e-12)
+    np.testing.assert_allclose(least_squares.chi2_std(cov), np.sqrt(2.0 * np.sum(lam_equal ** 2)), rtol=1e-12)
     # generalized_chi2_p_value drops <= 1e-12 * max(lam), leaving the three lam = 2.0 modes
     np.testing.assert_allclose(least_squares.generalized_chi2_p_value(7.0, cov), stats.chi2.sf(7.0 / 2.0, 3), rtol=1e-12)
 
@@ -192,6 +197,7 @@ def test_generalized_chi2_p_value_edge_cases():
     """Boundary values (chi2 = 0, tiny chi2, empty/non-positive residual_cov, extreme tail) and invalid inputs."""
     cov4 = np.diag([1.0, 2.0, 3.0, 4.0])
     assert least_squares.expected_chi2(np.zeros((0, 0))) == 0.0
+    assert least_squares.chi2_std(np.zeros((0, 0))) == 0.0
     assert least_squares.generalized_chi2_p_value(0.0, np.diag([1.0, 2.0])) == 1.0
     # Tiny chi2 > 0 gives u0 = pi / w >> 1, exercising the s = log(u) head quadrature (quad_tol = 1e-12)
     np.testing.assert_allclose(least_squares.generalized_chi2_p_value(1e-8, cov4), 1.0, atol=1e-11)
@@ -207,43 +213,63 @@ def test_generalized_chi2_p_value_edge_cases():
         with pytest.raises(ValueError):
             least_squares.expected_chi2(bad_cov)
         with pytest.raises(ValueError):
+            least_squares.chi2_std(bad_cov)
+        with pytest.raises(ValueError):
             least_squares.generalized_chi2_p_value(1.0, bad_cov)
 
 
 def test_goodness_of_fit():
-    """Correlated weights W = C^-1 give chi2_exp = dof and p_value = chi2_p_value; an external input adds
-    Tr(J_r C_ext J_r^T) to gamma and jackknife chi2_exp without changing error_chi2_exp."""
+    """Correlated weights W = C^-1 give chi2_exp = dof, chi2_std = sqrt(2 dof) and p_value = chi2_p_value; multi-ensemble
+    jackknife error_chi2_exp matches Bruno-Sommer eq. D.7; external inputs enter chi2_exp and chi2_std, not error_chi2_exp."""
     rng = np.random.default_rng(4)
     fit_range = np.arange(2, len(T))
+    dof = len(fit_range) - len(TRUE_P)
     grid = np.ix_(fit_range, fit_range)
-    n_cfg = 120
-    obs = np.asarray(_jnp_model(T, TRUE_P)) + 0.01 * ar1.generate_chains(np.full(len(T), 1.5), n_cfg, rng)
-    mc = Variable.from_data(obs, Layout("ens", np.arange(n_cfg)),
-                            bootstrap.generate_bootstrap_indices(60, n_cfg, rng))
+    n_cfg1, n_cfg2 = 120, 80
+    obs1 = np.asarray(_jnp_model(T, TRUE_P)) + 0.01 * ar1.generate_chains(np.full(len(T), 1.5), n_cfg1, rng)
+    obs2 = 0.01 * ar1.generate_chains(np.full(len(T), 2.0), n_cfg2, rng)
+    mc1 = Variable.from_data(obs1, Layout("ens1", np.arange(n_cfg1)),
+                             bootstrap.generate_bootstrap_indices(60, n_cfg1, rng))
+    mc2 = Variable.from_data(obs2, Layout("ens2", np.arange(n_cfg2)),
+                             bootstrap.generate_bootstrap_indices(60, n_cfg2, rng))
 
-    # W = C^-1 projects the data covariance onto I_dof, so chi2_exp == dof and p_value == chi2_p_value
+    # W = C^-1 projects the data covariance onto I_dof, so chi2_exp == dof, chi2_std == sqrt(2 dof), p_value == chi2_p_value
     for method, bin_size in (("jackknife", 4), ("bootstrap", 1)):
-        W_corr = np.linalg.inv(mc.total_covariance(method, bin_size=bin_size)[grid])
-        gof = mc.least_squares_fit(_jnp_model, fit_range, TRUE_P, weight_matrix=W_corr,
-                                   tolerance=1e-8).goodness_of_fit(method, bin_size=bin_size)
-        np.testing.assert_allclose(gof.chi2_exp, len(fit_range) - len(TRUE_P), rtol=1e-12)
+        W_corr = np.linalg.inv(mc1.total_covariance(method, bin_size=bin_size)[grid])
+        fit_corr = mc1.least_squares_fit(_jnp_model, fit_range, TRUE_P, weight_matrix=W_corr, tolerance=1e-8)
+        gof = fit_corr.goodness_of_fit(method, bin_size=bin_size)
+        np.testing.assert_allclose(gof.chi2_exp, dof, rtol=1e-12)
+        np.testing.assert_allclose(gof.chi2_std, np.sqrt(2.0 * dof), rtol=1e-12)
         np.testing.assert_allclose(gof.p_value, gof.chi2_p_value, rtol=1e-12)
+        if method == "jackknife":
+            np.testing.assert_allclose(gof.error_chi2_exp, np.sqrt(2.0 * dof / (n_cfg1 // bin_size)), rtol=1e-12)
+        else:
+            assert np.isnan(gof.error_chi2_exp)
 
-    # Identical central values isolate the external covariance C_ext in chi2_exp while error_chi2_exp stays statistical
+    # Multi-ensemble + external input: C_ext enters chi2_exp and chi2_std, while error_chi2_exp sums per-ensemble MC terms only
     C_ext = 1e-4 * _random_spd(rng, len(T))
     ext_mean = 0.05 * rng.normal(size=len(T))
     W = _random_spd(rng, len(fit_range))
-    fit_ext = Variable.derive(lambda d, e: d + e, mc,
+    bin_sizes = {"ens1": 4, "ens2": 2}
+    fit_ext = Variable.derive(lambda d1, d2, e: d1 + d2 + e, mc1, mc2,
                               Variable.from_external("ext", ext_mean, C_ext, num_bootstraps=60)).least_squares_fit(
         _jnp_model, fit_range, TRUE_P, weight_matrix=W, tolerance=1e-8)
-    fit_const = Variable.derive(lambda d: d + ext_mean, mc).least_squares_fit(
+    fit_const = Variable.derive(lambda d1, d2: d1 + d2 + ext_mean, mc1, mc2).least_squares_fit(
         _jnp_model, fit_range, TRUE_P, weight_matrix=W, tolerance=1e-8)
-    J_r = least_squares.projected_residual_jacobian(
-        least_squares.weighted_residual(_jnp_model), fit_ext.parameters.central_value,
-        fit_ext.data.central_value[fit_range], fit_range, least_squares.weight_cholesky(W))
-    ext_trace = least_squares.expected_chi2(J_r @ C_ext[grid] @ J_r.T)
+    bruno_sommer = _bruno_sommer_matrix(W, _model_jacobian(fit_range, fit_ext.parameters.central_value))
+    c_jk1 = mc1.jackknife_covariance(bin_sizes["ens1"])[grid]
+    c_jk2 = mc2.jackknife_covariance(bin_sizes["ens2"])[grid]
+    expected_jk_var = (2.0 / (n_cfg1 // bin_sizes["ens1"]) * np.trace((bruno_sommer @ c_jk1) @ (bruno_sommer @ c_jk1))
+                       + 2.0 / (n_cfg2 // bin_sizes["ens2"]) * np.trace((bruno_sommer @ c_jk2) @ (bruno_sommer @ c_jk2)))
+    c_tot_jk = c_jk1 + c_jk2 + C_ext[grid]
+    gof_jk_ext = fit_ext.goodness_of_fit("jackknife", bin_size=bin_sizes)
+    np.testing.assert_allclose(gof_jk_ext.error_chi2_exp, np.sqrt(expected_jk_var), rtol=1e-12)
+    np.testing.assert_allclose(gof_jk_ext.chi2_std,
+                               np.sqrt(2.0 * np.trace((bruno_sommer @ c_tot_jk) @ (bruno_sommer @ c_tot_jk))), rtol=1e-12)
+
+    ext_trace = float(np.trace(bruno_sommer @ C_ext[grid]))
     for method in ("gamma", "jackknife"):
-        np.testing.assert_allclose(fit_ext.goodness_of_fit(method).chi2_exp - fit_const.goodness_of_fit(method).chi2_exp,
-                                   ext_trace, rtol=1e-12)
-    np.testing.assert_allclose(fit_ext.goodness_of_fit("gamma").error_chi2_exp,
-                               fit_const.goodness_of_fit("gamma").error_chi2_exp, rtol=1e-12)
+        gof_ext = fit_ext.goodness_of_fit(method, bin_size=bin_sizes)
+        gof_const = fit_const.goodness_of_fit(method, bin_size=bin_sizes)
+        np.testing.assert_allclose(gof_ext.chi2_exp - gof_const.chi2_exp, ext_trace, rtol=1e-12)
+        np.testing.assert_allclose(gof_ext.error_chi2_exp, gof_const.error_chi2_exp, rtol=1e-12)

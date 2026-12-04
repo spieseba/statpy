@@ -2,7 +2,7 @@
 
 import functools
 import warnings
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -19,7 +19,7 @@ from scipy.linalg import cho_factor, cho_solve, cholesky
 
 from statpy import log
 from statpy._plot import legend_above, style_axes
-from statpy.statistics import gamma
+from statpy.statistics import bootstrap, gamma, jackknife
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -41,10 +41,11 @@ class HessianNotPositiveDefiniteError(Exception):
 
 @dataclass(frozen=True)
 class GoodnessOfFit:
-    """Bruno-Sommer expected chi^2 (arXiv:2209.14188), its gamma-method error (``NaN`` for jackknife and bootstrap),
-    generalized chi^2 p-value and standard chi^2(dof) p-value."""
+    """Bruno-Sommer expected chi^2 (arXiv:2209.14188), its Monte Carlo error (``NaN`` for bootstrap), the standard
+    deviation ``chi2_std`` of the chi^2 distribution, generalized chi^2 p-value and standard chi^2(dof) p-value."""
     chi2_exp: float
     error_chi2_exp: float
+    chi2_std: float
     p_value: float
     chi2_p_value: float
 
@@ -64,15 +65,14 @@ class LeastSquaresFit:
     def goodness_of_fit(self, method: Literal["gamma", "jackknife", "bootstrap"] = "gamma",
                         S: float | Mapping[str, float] = 1.5,
                         bin_size: int | Mapping[str, int] = 1) -> GoodnessOfFit:
-        """Return the Bruno-Sommer expected chi^2, its error, the generalized chi^2 p-value and the standard
-        chi^2(dof) p-value, from the residual covariance of ``method`` ("gamma" at ``S``, "jackknife" at
-        ``bin_size`` or "bootstrap", including external inputs)."""
+        """Return the Bruno-Sommer expected chi^2, its Monte Carlo error, the chi^2 standard deviation, the generalized
+        chi^2 p-value and the standard chi^2(dof) p-value, from the residual covariance of ``method`` ("gamma" at
+        ``S``, "jackknife" at ``bin_size`` or "bootstrap", including external inputs)."""
         if method not in ("gamma", "jackknife", "bootstrap"):
             raise ValueError(f"method must be gamma, jackknife or bootstrap, got {method!r}")
         residual_jac = projected_residual_jacobian(
             weighted_residual(self.model), self.parameters.central_value, self.data.central_value[self.fit_range],
             self.fit_range, weight_cholesky(self.weight_matrix))
-        grid = np.ix_(self.fit_range, self.fit_range)
         if method == "gamma":
             if self.data.fluctuations is None:
                 raise ValueError("goodness_of_fit: variable has no fluctuations")
@@ -80,14 +80,21 @@ class LeastSquaresFit:
             residual_cov, error_chi2_exp = gamma_residual_covariance(
                 self.data.fluctuations[:, self.fit_range], residual_jac, layout.ensembles,
                 layout.monte_carlo_times, layout.replicas, S)
-            if self.data.external_inputs:
-                residual_cov = residual_cov + residual_jac @ self.data.external_covariance()[grid] @ residual_jac.T
+        elif method == "jackknife":
+            replicates = [rep[:, self.fit_range] for rep in self.data._jackknife_replicates(bin_size)]
+            residual_cov, error_chi2_exp = jackknife_residual_covariance(replicates, residual_jac)
         else:
-            residual_cov = residual_jac @ self.data.total_covariance(method, bin_size=bin_size)[grid] @ residual_jac.T
+            if self.data.bootstrap_replicates is None:
+                raise ValueError("goodness_of_fit: variable has no bootstrap replicates")
+            residual_cov = bootstrap.covariance(self.data.bootstrap_replicates[:, self.fit_range] @ residual_jac.T)
             error_chi2_exp = np.nan
+        if method != "bootstrap" and self.data.external_inputs:
+            grid = np.ix_(self.fit_range, self.fit_range)
+            residual_cov = residual_cov + residual_jac @ self.data.external_covariance()[grid] @ residual_jac.T
         return GoodnessOfFit(
             chi2_exp=expected_chi2(residual_cov),
             error_chi2_exp=error_chi2_exp,
+            chi2_std=chi2_std(residual_cov),
             p_value=generalized_chi2_p_value(self.chi2, residual_cov),
             chi2_p_value=chi2_p_value(self.chi2, self.dof),
         )
@@ -309,6 +316,22 @@ def gamma_residual_covariance(fluctuations: np.ndarray, residual_jac: np.ndarray
     return covariance, float(np.sqrt(variance_chi2_exp))
 
 
+def jackknife_residual_covariance(ensemble_replicates: Sequence[np.ndarray],
+                                  residual_jac: np.ndarray) -> tuple[np.ndarray, float]:
+    """Return ``(covariance, error_chi2_exp)`` for the projected jackknife replicates ``replicates_e @ residual_jac.T``:
+    the ``(dof, dof)`` jackknife covariance summed over ensembles, and the error
+    ``sqrt(sum_e 2 / N_{B,e} * Tr(C_e^2))`` of ``chi2_exp = Tr(covariance)`` (Bruno-Sommer arXiv:2209.14188, eq. D.7).
+    ``residual_jac`` is from ``projected_residual_jacobian``."""
+    dof = residual_jac.shape[0]
+    covariance = np.zeros((dof, dof))
+    variance_chi2_exp = 0.0
+    for replicates_e in ensemble_replicates:
+        c_e = jackknife.covariance(replicates_e @ residual_jac.T)
+        covariance += c_e
+        variance_chi2_exp += 2.0 / len(replicates_e) * float(np.sum(c_e ** 2))
+    return covariance, float(np.sqrt(variance_chi2_exp))
+
+
 def _check_residual_covariance(residual_cov: ArrayLike, caller: str) -> np.ndarray:
     """Return symmetrized square 2-D finite ``residual_cov``, raising ``ValueError`` if invalid."""
     cov = np.asarray(residual_cov, dtype=float)
@@ -323,6 +346,13 @@ def _check_residual_covariance(residual_cov: ArrayLike, caller: str) -> np.ndarr
 def expected_chi2(residual_cov: ArrayLike) -> float:
     """Return the Bruno-Sommer expected chi^2 ``Tr(residual_cov)`` (arXiv:2209.14188)."""
     return float(np.trace(_check_residual_covariance(residual_cov, "expected_chi2")))
+
+
+def chi2_std(residual_cov: ArrayLike) -> float:
+    """Return the standard deviation ``sqrt(2 Tr(residual_cov^2))`` of the Bruno-Sommer chi^2 distribution
+    (arXiv:2209.14188, eq. 2.19)."""
+    cov = _check_residual_covariance(residual_cov, "chi2_std")
+    return float(np.sqrt(2.0 * np.sum(cov ** 2)))
 
 
 def generalized_chi2_p_value(chi2_value: float, residual_cov: ArrayLike) -> float:
