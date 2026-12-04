@@ -16,13 +16,16 @@ from statpy.variable import Variable
 # ---------------------------------------------------------------------------
 
 def meson_fold_correlator(correlator: np.ndarray, time_parity: int = 1) -> np.ndarray:
-    """Fold a meson correlator around T/2; time_parity is +1 (even) or -1 (odd)."""
+    """Fold a meson correlator around T/2 along its last axis; time_parity is +1 (even) or -1 (odd)."""
     time_parity = _validate_time_parity(time_parity)
-    half = len(correlator) // 2
-    first_half = correlator[:half]
-    second_half = np.roll(np.flip(correlator[half:]), 1) * time_parity
-    second_half[0] = first_half[0]
-    return np.mean([first_half, second_half], axis=0)
+    correlator = np.asarray(correlator)
+    if correlator.ndim < 1 or correlator.shape[-1] < 2 or correlator.shape[-1] % 2 != 0:
+        raise ValueError("correlator time axis must have an even length of at least 2")
+    half = correlator.shape[-1] // 2
+    first_half = correlator[..., :half]
+    second_half = np.roll(np.flip(correlator[..., half:], axis=-1), 1, axis=-1) * time_parity
+    second_half[..., 0] = first_half[..., 0]
+    return (first_half + second_half) / 2
 
 
 def _validate_time_parity(time_parity: int) -> int:

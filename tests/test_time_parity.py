@@ -16,6 +16,13 @@ def test_fold_values(sign):
     np.testing.assert_array_equal(meson_fold_correlator(arr, sign), expected)
 
 
+@pytest.mark.parametrize("sign", [1, -1])
+def test_fold_leading_axes(sign):
+    batch = np.arange(48.0).reshape(2, 3, 8)
+    expected = np.stack([[meson_fold_correlator(c, sign) for c in row] for row in batch])
+    np.testing.assert_array_equal(meson_fold_correlator(batch, sign), expected)
+
+
 @pytest.mark.parametrize("time_parity", [1, -1])
 def test_masked_average_does_not_mutate_source(time_parity):
     sample = np.arange(32.0).reshape(2, 2, 8)[:, :, ::2]
