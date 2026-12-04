@@ -1,6 +1,6 @@
-"""Helpers shared by the plot methods: component selection, labels, legend and the common style."""
+"""Helpers shared by the plot methods: component selection, labels, legend, history plots and the common style."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -8,6 +8,8 @@ import numpy as np
 if TYPE_CHECKING:
     from matplotlib.artist import Artist
     from matplotlib.axes import Axes
+
+    from statpy.variable import Layout
 
 
 def select_component(values: np.ndarray, component: int | tuple[int, ...]) -> np.ndarray:
@@ -41,3 +43,32 @@ def style_axes(ax: Axes) -> None:
     ax.spines[["top", "right"]].set_visible(False)
     ax.spines[["left", "bottom"]].set_color("0.75")
     ax.tick_params(color="0.75")
+
+
+def plot_monte_carlo_history(ax: Axes, values: np.ndarray, layout: Layout, reference: float | Mapping[str, float],
+                        ylabel: str, reference_name: str = "central value") -> Axes:
+    """Plot ``values`` into ``ax`` against Monte Carlo time, the replicas of every ensemble one after another, with
+    a line at ``reference`` (a dict by ensemble name: one line per ensemble, over its replicas); legend of the
+    ensembles and replicas (if more than one) and the reference line."""
+    offset = 0
+    segments = []
+    for name, replica, rows in layout._replica_rows():
+        times = layout.monte_carlo_times[rows] - layout.monte_carlo_times[rows][0]
+        if offset:
+            ax.axvline(offset - 0.5, color="0.6", linewidth=0.8)
+        # NaN at gaps, so the line breaks there
+        gaps = np.flatnonzero(np.diff(times) > np.diff(times).min()) + 1
+        label = " ".join(([name] if name else []) + ([f"replica {replica}"] if replica is not None else []))
+        ax.plot(np.insert((times + offset).astype(float), gaps, np.nan), np.insert(values[rows], gaps, np.nan),
+                linewidth=0.7, label=label or None)
+        segments.append((name, offset, offset + times[-1]))
+        offset += times[-1] + 1
+    if isinstance(reference, Mapping):
+        names, starts, ends = zip(*segments)
+        ax.hlines([reference[name] for name in names], starts, ends, color="0.15", linewidth=1, label=reference_name)
+    else:
+        ax.axhline(reference, color="0.15", linewidth=1, label=f"{reference_name} = {reference:.4g}")
+    legend_above(ax, *ax.get_legend_handles_labels())
+    ax.set(xlabel="Monte Carlo time", ylabel=ylabel)
+    style_axes(ax)
+    return ax

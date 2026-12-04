@@ -8,7 +8,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from statpy import log
-from statpy._plot import legend_above, select_component, style_axes
+from statpy._plot import plot_monte_carlo_history, select_component
 from statpy.statistics import bootstrap, gamma, jackknife, least_squares
 from statpy.statistics import core as statistics
 
@@ -68,6 +68,19 @@ class Layout:
     def ensemble_names(self) -> tuple[str, ...]:
         """The names of the ensembles in sorted order."""
         return tuple(np.unique(self.ensembles).tolist())
+
+    def _replica_rows(self) -> list[tuple[str | None, int | None, np.ndarray]]:
+        """Name, replica and rows of every replica of every ensemble, in layout order. The name is None for one
+        ensemble, the replica is None if its ensemble has one replica."""
+        names = self.ensemble_names
+        replica_rows = []
+        for name in names:
+            in_ensemble = self.ensembles == name
+            replicas = np.unique(self.replicas[in_ensemble])
+            for replica in replicas:
+                replica_rows.append((name if len(names) > 1 else None, replica if len(replicas) > 1 else None,
+                                     in_ensemble & (self.replicas == replica)))
+        return replica_rows
 
     @staticmethod
     def merge(*layouts: Layout) -> Layout:
@@ -147,7 +160,7 @@ class Variable:
         configurations = (f"on ensemble{'s' if len(names) > 1 else ''} {', '.join(names)}, "
                           f"{len(layout.replicas)} configurations{reweighted}") if names else "without configurations"
         lines = [f"Variable of shape {np.shape(self.central_value)} {configurations}"]
-        for name, replica, rows in _replica_rows(layout):
+        for name, replica, rows in layout._replica_rows():
             times = layout.monte_carlo_times[rows]
             if len(times) == 1:
                 line = f"Monte Carlo time {times[0]}"
@@ -853,10 +866,10 @@ class Variable:
         budget = [["error budget", share_col, *(f"σ_{m}" for m in source_errors), "tau_int", "W", "replica p"]]
         for label, index in _selected_components(shape, components):
             value_error = errors[primary][index].item() if primary else None
-            rows.append([label, _with_error(self.central_value[index].item(), value_error),
-                         "" if corrected is None else _with_error(corrected[index].item(), value_error),
+            rows.append([label, log.format_value(self.central_value[index].item(), value_error),
+                         "" if corrected is None else log.format_value(corrected[index].item(), value_error),
                          "" if bias_over_error is None else f"{bias_over_error[index]:.2f}",
-                         *(_error_text(err[index].item()) for err in errors.values()),
+                         *(log.format_error(err[index].item()) for err in errors.values()),
                          *diagnostics(single_ens, index)])
             # no row for a source with variance shares below 0.05%: the component does not depend on it
             shown = [src for src in (*sizes, *external_errors) if multiple and any(
@@ -868,12 +881,12 @@ class Variable:
                 for src in shown:
                     share = f"{100 * (source_errors[budget_primary][src][index].item() / total)**2:.1f}%" if total else ""
                     budget.append([("  " if label else "") + src, share,
-                                   *(_error_text(by_src[src][index].item()) for by_src in source_errors.values()),
+                                   *(log.format_error(by_src[src][index].item()) for by_src in source_errors.values()),
                                    *diagnostics(src, index)])
-        _print_table(rows)
+        log.print_table(rows, align="<>", drop_empty=True)
         if len(budget) > 1:
             print()
-            _print_table(budget)
+            log.print_table(budget, align="<>", drop_empty=True)
 
     # ---------------------------------------------------------------------------
     # Plots
@@ -887,9 +900,9 @@ class Variable:
         observations = select_component(self.observations, component)
         central_value = self.central_value[np.index_exp[component]].item()
         if not weighted:
-            return _monte_carlo_history(ax, observations, self.layout, central_value, "observation")
+            return plot_monte_carlo_history(ax, observations, self.layout, central_value, "observation")
         weights = self.layout.weights
-        return _monte_carlo_history(ax, weights * observations / np.mean(weights), self.layout, central_value,
+        return plot_monte_carlo_history(ax, weights * observations / np.mean(weights), self.layout, central_value,
                                     "weighted observation")
 
     def plot_fluctuations(self, ax: Axes, component: int | tuple[int, ...] = ()) -> Axes:
@@ -899,7 +912,7 @@ class Variable:
         if not self.layout.ensemble_names:
             raise ValueError("plot_fluctuations: variable has no configurations")
         central_value = self.central_value[np.index_exp[component]].item()
-        return _monte_carlo_history(ax, central_value + select_component(self.fluctuations, component), self.layout,
+        return plot_monte_carlo_history(ax, central_value + select_component(self.fluctuations, component), self.layout,
                                     central_value, "central value + fluctuation")
 
     def plot_weights(self, ax: Axes) -> Axes:
@@ -909,7 +922,7 @@ class Variable:
             raise ValueError("plot_weights: variable has no configurations")
         weights = self.layout.weights
         means = {name: np.mean(weights[self.layout.ensembles == name]).item() for name in names}
-        return _monte_carlo_history(ax, weights, self.layout, means if len(names) > 1 else means[names[0]], "weight",
+        return plot_monte_carlo_history(ax, weights, self.layout, means if len(names) > 1 else means[names[0]], "weight",
                                     reference_name="mean")
 
 
@@ -935,16 +948,6 @@ def _selected_components(shape: tuple[int, ...], components: Mapping[str, int | 
     return [(", ".join(map(str, index)), index) for index in indices]
 
 
-def _with_error(value: float, error: float | None) -> str:
-    """``value(error)``, or the value with six digits without an error."""
-    return f"{value:.6g}" if error is None else log.format_paren(value, error)
-
-
-def _error_text(error: float) -> str:
-    """``error`` formatted to two significant digits, keeping trailing zeros."""
-    return f"{error:#.2g}".rstrip(".")
-
-
 def _setting_text(setting: float | Mapping[str, float] | Mapping[str, int], sizes: Mapping[str, np.ndarray],
                   default: float, *, omit_default: bool = False) -> str:
     """Format a scalar or per-ensemble ``setting`` for the ``sizes`` ensembles."""
@@ -956,14 +959,6 @@ def _setting_text(setting: float | Mapping[str, float] | Mapping[str, int], size
     return ", ".join(f"{name}: {val}" for name, val in resolved.items())
 
 
-def _print_table(rows: list[list[str]]) -> None:
-    """Print ``rows`` (the first is the header): left-align label col 0, right-align numeric cols, drop empty cols."""
-    columns = [i for i in range(len(rows[0])) if any(row[i] for row in rows[1:])]
-    widths = {i: max(len(row[i]) for row in rows) for i in columns}
-    for row in rows:
-        print("  ".join(row[i].ljust(widths[i]) if i == 0 else row[i].rjust(widths[i]) for i in columns).rstrip())
-
-
 def _row_ensembles(layout: Layout, field: str) -> np.ndarray:
     """Ensemble name of each row of ``field``: one row per (ensemble, replica) for replica central values, else
     one per configuration."""
@@ -973,46 +968,3 @@ def _row_ensembles(layout: Layout, field: str) -> np.ndarray:
     return np.concatenate([layout.ensembles[:0]]
                           + [np.full(len(np.unique(layout.replicas[layout.ensembles == name])), name)
                              for name in layout.ensemble_names])
-
-
-def _replica_rows(layout: Layout) -> list[tuple[str | None, int | None, np.ndarray]]:
-    """Name, replica and rows of every replica of every ensemble, in layout order. The name is None for one
-    ensemble, the replica is None if its ensemble has one replica."""
-    names = layout.ensemble_names
-    replica_rows = []
-    for name in names:
-        in_ensemble = layout.ensembles == name
-        replicas = np.unique(layout.replicas[in_ensemble])
-        for replica in replicas:
-            replica_rows.append((name if len(names) > 1 else None, replica if len(replicas) > 1 else None,
-                                 in_ensemble & (layout.replicas == replica)))
-    return replica_rows
-
-
-def _monte_carlo_history(ax: Axes, values: np.ndarray, layout: Layout, reference: float | Mapping[str, float],
-                         ylabel: str, reference_name: str = "central value") -> Axes:
-    """Plot ``values`` into ``ax`` against Monte Carlo time, the replicas of every ensemble one after another, with
-    a line at ``reference`` (a dict by ensemble name: one line per ensemble, over its replicas); legend of the
-    ensembles and replicas (if more than one) and the reference line."""
-    offset = 0
-    segments = []
-    for name, replica, rows in _replica_rows(layout):
-        times = layout.monte_carlo_times[rows] - layout.monte_carlo_times[rows][0]
-        if offset:
-            ax.axvline(offset - 0.5, color="0.6", linewidth=0.8)
-        # NaN at gaps, so the line breaks there
-        gaps = np.flatnonzero(np.diff(times) > np.diff(times).min()) + 1
-        label = " ".join(([name] if name else []) + ([f"replica {replica}"] if replica is not None else []))
-        ax.plot(np.insert((times + offset).astype(float), gaps, np.nan), np.insert(values[rows], gaps, np.nan),
-                linewidth=0.7, label=label or None)
-        segments.append((name, offset, offset + times[-1]))
-        offset += times[-1] + 1
-    if isinstance(reference, Mapping):
-        names, starts, ends = zip(*segments)
-        ax.hlines([reference[name] for name in names], starts, ends, color="0.15", linewidth=1, label=reference_name)
-    else:
-        ax.axhline(reference, color="0.15", linewidth=1, label=f"{reference_name} = {reference:.4g}")
-    legend_above(ax, *ax.get_legend_handles_labels())
-    ax.set(xlabel="Monte Carlo time", ylabel=ylabel)
-    style_axes(ax)
-    return ax
