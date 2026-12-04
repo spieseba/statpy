@@ -2,7 +2,7 @@
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
-from statpy.log import message
+from statpy.log import format_fields, message
 from statpy.qcd.correlator import numba_models
 from statpy.qcd.correlator.effective_observables import effective_mass
 
@@ -89,8 +89,8 @@ def propose_ground_state_range(fit_model: str, times: NDArray[np.integer], varia
 # Signal-to-noise cut
 # ---------------------------------------------------------------------------
 
-def signal_to_noise_tmax(mean: np.ndarray, variance: np.ndarray, min_signal_to_noise: float, tmin: int | None = None,
-                         debug: bool = False) -> int:
+def signal_to_noise_tmax(mean: np.ndarray, variance: np.ndarray, min_signal_to_noise: float, tmin: int | None = None, *,
+                         silent: bool = False) -> int:
     """Return the first failing slice (exclusive endpoint), or the data length.
 
     A failure is S/N below the required threshold or NaN. Search all slices
@@ -108,14 +108,11 @@ def signal_to_noise_tmax(mean: np.ndarray, variance: np.ndarray, min_signal_to_n
         reason = "End of data; no failing slice in search region"
     else:
         reason = "First NaN" if np.isnan(signal_to_noise[tmax]) else "First value below threshold"
-    search_region = "all time slices" if tmin is None else f"t > {tmin}"
-    message(
-        "Signal-to-noise cutoff\n"
-        f"  {'Threshold':<14} {min_signal_to_noise}\n"
-        f"  {'Search region':<14} {search_region}\n"
-        f"  {'tmax':<14} {tmax} (exclusive)\n"
-        f"  {'Reason':<14} {reason}"
-    )
-    if debug:
-        message(f"Signal-to-noise values ({len(signal_to_noise)} slices):\n{signal_to_noise}")
+    fields = {
+        "Threshold": min_signal_to_noise,
+        "Search region": "all time slices" if tmin is None else f"t > {tmin}",
+        "tmax": f"{tmax} (exclusive)",
+        "Reason": reason,
+    }
+    message("Signal-to-noise cutoff\n" + format_fields(fields, indent=2), silent)
     return tmax

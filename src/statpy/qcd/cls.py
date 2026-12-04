@@ -96,7 +96,7 @@ def load_CLS(fn: str, rwf_fn: str, correlator_patterns: list[str], stream_tag: s
         layout = Layout(stream[1], -common_cfgs if reverse else common_cfgs,
                         replicas=np.full(len(common_cfgs), int(stream[2])), weights=weights)
 
-        db = Database()
+        db = Database(silent=silent)
         _populate_data(db, f, compiled_patterns, h5_idx, layout, stream_tag, run_tag)
     return db, common_cfgs
 

@@ -34,16 +34,16 @@ class Database(Mapping[str, Variable]):
     # Constructors
     # ---------------------------------------------------------------------------
 
-    def __init__(self, *args: Path | Database) -> None:
+    def __init__(self, *args: Path | Database, silent: bool = False) -> None:
         """Create a Database from database files (``Path``) or Databases with disjoint tags."""
         global _commit_logged
         self._variables: dict[str, Variable] = {}
-        if not _commit_logged:
+        if not silent and not _commit_logged:
             message(f"Initialized database with statpy commit hash {statpy.__commit__}.")
             _commit_logged = True
         for src in args:
             if isinstance(src, Path):
-                self.load(src)
+                self.load(src, silent=silent)
             elif isinstance(src, Database):
                 self._check_new_tags(src._variables, "Database merge")
                 for t, variable in src._variables.items():
@@ -58,9 +58,9 @@ class Database(Mapping[str, Variable]):
     # File I/O
     # ---------------------------------------------------------------------------
 
-    def load(self, src: Path) -> None:
+    def load(self, src: Path, *, silent: bool = False) -> None:
         """Load the database file ``src`` (``Path``) and add its variables; tags must not overlap."""
-        message(f"Load {src}")
+        message(f"Load {src}", silent)
         if not src.is_file():
             raise FileNotFoundError(f"{src} not found")
         with h5py.File(src, "r") as f:
