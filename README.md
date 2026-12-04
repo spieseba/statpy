@@ -142,7 +142,7 @@ ax.errorbar(t[:-1], effective_mass.central_value, effective_mass.gamma_method().
 ax.axhline(0.3, color="C1", label="exact value")
 ax.set(xlabel="$t$", ylabel=r"$m_\mathrm{eff}(t)$")
 ax.legend()
-sp.plot.style_axes(ax)
+ax.grid(alpha=0.3)
 fig.savefig("effective_mass.png", dpi=150)
 ```
 

@@ -18,7 +18,7 @@ from scipy.integrate import quad
 from scipy.linalg import cho_factor, cho_solve, cholesky
 
 from statpy import log
-from statpy.plot import legend_above, style_axes
+from statpy._plot import legend_above, style_axes
 from statpy.statistics import gamma
 
 if TYPE_CHECKING:

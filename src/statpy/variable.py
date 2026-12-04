@@ -8,7 +8,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from statpy import log
-from statpy.plot import legend_above, select_component, style_axes
+from statpy._plot import legend_above, select_component, style_axes
 from statpy.statistics import bootstrap, gamma, jackknife, least_squares
 from statpy.statistics import core as statistics
 

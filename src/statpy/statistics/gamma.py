@@ -15,8 +15,8 @@ from numpy.typing import NDArray
 from scipy import stats
 from scipy.fft import irfft, next_fast_len, rfft
 
+from statpy._plot import label_top, legend_above, select_component, style_axes
 from statpy.log import format_paren
-from statpy.plot import label_top, legend_above, select_component, style_axes
 from statpy.statistics.core import rescale_covariance
 
 if TYPE_CHECKING:
