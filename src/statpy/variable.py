@@ -307,7 +307,8 @@ class Variable:
 
     @classmethod
     def derive(cls, func: Callable[..., np.ndarray | jax.Array], *variables: Variable,
-               jacobians: Literal["jax"] | Sequence[np.ndarray] | None = "jax", use_vmap: bool = True) -> Self:
+               jacobians: Literal["jax"] | Sequence[np.ndarray] | None = "jax", use_vmap: bool = True,
+               central_value: ArrayLike | None = None) -> Self:
         """Variable for ``func`` of the inputs: central value, replica central values, fluctuations and replicates.
 
         The result has the configurations of all ensembles of the inputs; inputs with the same ensemble must have
@@ -316,20 +317,22 @@ class Variable:
         array per input, shape output + input), ``None`` propagates none. ``use_vmap`` evaluates the replicates in
         one jax batch, else in a loop. If jax cannot trace ``func`` (it needs jax.numpy), the loop is used and
         ``"jax"`` gives no fluctuations. Parts that cannot be propagated are dropped with a warning. External inputs
-        are propagated with the same Jacobian; without it they are kept with ``jacobian=None``.
+        are propagated with the same Jacobian; without it they are kept with ``jacobian=None``. ``central_value``, if
+        given, is used instead of evaluating ``func`` at the central values.
         """
         if isinstance(jacobians, str) and jacobians != "jax":
             raise ValueError(f'derive: jacobians must be "jax", a list of arrays or None, not {jacobians!r}')
         layout = Layout.merge(*(variable.layout for variable in variables))
-        central_values = [variable.central_value for variable in variables]
-        compatible = (jacobians == "jax" or use_vmap) and cls._is_jax_compatible(func, central_values, use_vmap)
+        input_central_values = [variable.central_value for variable in variables]
+        compatible = (jacobians == "jax" or use_vmap) and cls._is_jax_compatible(func, input_central_values, use_vmap)
         input_fluctuations = cls._field_on_merged_layout(variables, "fluctuations", layout)
         input_jacobians = None if jacobians == "jax" else jacobians
         has_external_inputs = any(variable.external_inputs for variable in variables)
         if jacobians == "jax" and compatible and (input_fluctuations is not None or has_external_inputs):
-            central_value, input_jacobians = gamma.value_and_jacobians(func, central_values)
+            computed_value, input_jacobians = gamma.value_and_jacobians(func, input_central_values)
+            central_value = computed_value if central_value is None else np.asarray(central_value)
         else:
-            central_value = np.asarray(func(*central_values))
+            central_value = np.asarray(func(*input_central_values) if central_value is None else central_value)
         if input_fluctuations is not None and input_jacobians is not None:
             fluctuations = gamma.project_fluctuations(input_jacobians, input_fluctuations)
         else:
