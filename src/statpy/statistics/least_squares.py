@@ -1,4 +1,4 @@
-"""Least-squares fits minimized with Migrad (iminuit)."""
+"""Least-squares fits minimized with Migrad (iminuit) or Levenberg-Marquardt (JAX)."""
 
 import functools
 import warnings
@@ -20,6 +20,7 @@ from scipy.linalg import cho_factor, cho_solve, cholesky
 from statpy import log
 from statpy._plot import legend_above, style_axes
 from statpy.statistics import bootstrap, gamma, jackknife
+from statpy.statistics._levenberg_marquardt import levenberg_marquardt
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -186,15 +187,16 @@ class ModelFit(LeastSquaresFit):
 # ---------------------------------------------------------------------------
 
 def least_squares_fit(residual: Residual, *variables: Variable, initial_parameters: ArrayLike,
-                      numba_residual: Residual | None = None, tolerance: float = 1e-4,
+                      minimizer: Literal["migrad", "levenberg-marquardt"] = "migrad",
+                      numba_residual: Residual | None = None, tolerance: float | None = None,
                       max_calls: int | None = None) -> LeastSquaresFit:
-    """Least-squares fit of the 1-D jnp function ``r = residual(parameters, *xs)``, minimizing ``r @ r`` at the central
-    values of ``variables``; refit each replica central value and jackknife and bootstrap replicate present, starting
-    from the central parameters.
+    """Least-squares fit of the 1-D jnp function ``r = residual(parameters, *xs)``, minimizing ``r @ r`` at the
+    central values of ``variables`` and refitting each replica and replicate from the central parameters.
 
-    ``numba_residual``, the same function in numba, replaces ``residual`` in the fits to speed them up. Bind fixed
-    arrays across repeated fits with ``functools.partial`` so compiled code is reused. Fluctuations and external
-    inputs are propagated with ``residual``. Returns a ``LeastSquaresFit``. ``tolerance`` is Migrad's.
+    ``minimizer`` selects ``"migrad"`` (``migrad_minimize``) or ``"levenberg-marquardt"``
+    (``levenberg_marquardt_minimize``, batched with ``jax.vmap``). ``numba_residual`` replaces ``residual`` in
+    ``"migrad"`` fits (bind fixed arrays with ``functools.partial`` to reuse compiled code). Fluctuations and external
+    inputs are propagated with ``residual``.
     """
     from statpy.variable import Variable
 
@@ -213,28 +215,31 @@ def least_squares_fit(residual: Residual, *variables: Variable, initial_paramete
                          f"{len(initial_parameters)} parameters, dof = {dof}")
 
     chi2_function = chi2(residual if numba_residual is None else numba_residual)
+    if minimizer == "migrad":
+        grad = (lambda p, *xs: chi2_gradient(residual, p, *xs)) if numba_residual is None else None
+        fit = functools.partial(migrad_minimize, lambda p, *xs: float(chi2_function(p, *xs)),
+                                tolerance=tolerance, max_calls=max_calls, objective_gradient=grad)
+    elif minimizer == "levenberg-marquardt":
+        if numba_residual is not None:
+            raise ValueError('least_squares_fit: numba_residual cannot be used with minimizer="levenberg-marquardt"')
+        fit = functools.partial(levenberg_marquardt_minimize, residual, tolerance=tolerance, max_calls=max_calls)
+    else:
+        raise ValueError(f'least_squares_fit: minimizer must be "migrad" or "levenberg-marquardt", got {minimizer!r}')
 
-    def objective(parameters: np.ndarray, *args: np.ndarray) -> float:
-        return float(chi2_function(parameters, *args))
-
-    def exact_gradient(parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
-        return chi2_gradient(residual, parameters, *args)
-
-    objective_gradient = exact_gradient if numba_residual is None else None
-    parameters = minimize(objective, *central_values, initial_parameters=initial_parameters,
-                          tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
-    chi2_value = objective(parameters, *central_values)
+    parameters = np.asarray(fit(*central_values, initial_parameters=initial_parameters), dtype=float)
+    chi2_value = float(chi2_function(parameters, *central_values))
     if not np.isfinite(chi2_value):
         raise ConvergenceError(f"least_squares_fit: non-finite chi^2 = {chi2_value}")
-
-    def fit_replicate(*xs: np.ndarray) -> np.ndarray:
-        return minimize(objective, *xs, initial_parameters=parameters,
-                        tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
 
     need_jacobians = all(v.fluctuations is not None for v in variables) or any(v.external_inputs for v in variables)
     # () instead of None so derive still warns when only some inputs have fluctuations
     jacobians = parameter_jacobians(residual, parameters, *central_values) if need_jacobians else ()
-    fitted = Variable.derive(fit_replicate, *variables, jacobians=jacobians, use_vmap=False, central_value=parameters)
+    fitted = Variable.derive(functools.partial(fit, initial_parameters=parameters), *variables,
+                             jacobians=jacobians, use_vmap=(minimizer == "levenberg-marquardt"),
+                             central_value=parameters)
+    if any(r is not None and not np.isfinite(r).all() for r in (
+            fitted.replica_central_values, fitted.jackknife_replicates, fitted.bootstrap_replicates)):
+        raise ConvergenceError("Levenberg-Marquardt did not converge")
 
     return LeastSquaresFit(fitted, chi2_value, dof, residual, variables)
 
@@ -301,20 +306,34 @@ def chi2_gradient(residual: Residual, parameters: np.ndarray, *args: np.ndarray)
     return _chi2_gradient(_as_jax_callable(residual), parameters, *args)
 
 
-def minimize(objective: Callable[..., float], *args: np.ndarray, initial_parameters: np.ndarray,
-             tolerance: float | None, max_calls: int | None,
-             objective_gradient: Callable[..., np.ndarray | jax.Array] | None) -> np.ndarray:
-    """Return the parameters minimizing ``objective(parameters, *args)`` with Migrad, starting from
-    ``initial_parameters``."""
+def migrad_minimize(objective: Callable[..., float], *args: np.ndarray, initial_parameters: np.ndarray,
+                    tolerance: float | None = None, max_calls: int | None = None,
+                    objective_gradient: Callable[..., np.ndarray | jax.Array] | None = None) -> np.ndarray:
+    """Return the parameters minimizing the scalar ``objective(parameters, *args)`` with Migrad, starting from
+    ``initial_parameters`` (``tolerance`` defaults to ``1e-4``)."""
     grad = (lambda parameters: objective_gradient(parameters, *args)) if objective_gradient is not None else None
     minuit = Minuit(lambda parameters: objective(parameters, *args), initial_parameters, grad=grad)  # pyrefly: ignore[bad-argument-type]  # iminuit types fcn with float arguments only
-    minuit.tol = tolerance
+    minuit.tol = 1e-4 if tolerance is None else tolerance
     minuit.migrad(ncall=max_calls)
     if not minuit.valid:
         raise ConvergenceError("Migrad did not converge")
     parameters = np.array(minuit.values)
     if not np.isfinite(parameters).all():
         raise ConvergenceError(f"Migrad produced non-finite parameters: {parameters}")
+    return parameters
+
+
+def levenberg_marquardt_minimize(residual: Residual, *args: np.ndarray | jax.Array, initial_parameters: ArrayLike,
+                                 tolerance: float | None = None, max_calls: int | None = None) -> jax.Array:
+    """Return the parameters minimizing ``r @ r`` for ``r = residual(parameters, *args)`` with Levenberg-Marquardt,
+    starting from ``initial_parameters`` (``tolerance`` sets ``ftol = xtol = gtol``, default ``1e-8``; ``max_calls``
+    defaults to ``100 * len(initial_parameters)``; under ``jax.vmap`` non-converged solves return ``NaN``)."""
+    p0 = jnp.asarray(initial_parameters, dtype=float)
+    tol = 1e-8 if tolerance is None else tolerance
+    calls = 100 * len(p0) if max_calls is None else max_calls
+    parameters = _levenberg_marquardt(_as_jax_callable(residual), p0, tol, calls, *args)
+    if not isinstance(parameters, jax.core.Tracer) and not np.isfinite(parameters).all():
+        raise ConvergenceError("Levenberg-Marquardt did not converge")
     return parameters
 
 
@@ -344,6 +363,16 @@ def _chi2_gradient(residual: jax.tree_util.Partial, parameters: np.ndarray, *arg
         r = residual(p, *xs)
         return r @ r
     return jax.grad(residual_chi2)(parameters, *args)
+
+
+@jax.jit
+def _levenberg_marquardt(residual: jax.tree_util.Partial, initial_parameters: jax.Array, tolerance: float,
+                         max_calls: int, *args: np.ndarray | jax.Array) -> jax.Array:
+    """Levenberg-Marquardt solve for a JAX-pytree ``residual`` (``NaN`` if not converged), compiled once per
+    underlying function and array shapes."""
+    result = levenberg_marquardt(lambda p: residual(p, *args), initial_parameters,
+                                 ftol=tolerance, xtol=tolerance, gtol=tolerance, max_nfev=max_calls)
+    return jnp.where(result.success, result.x, jnp.nan)
 
 
 def _as_jax_callable(func: Residual) -> jax.tree_util.Partial:

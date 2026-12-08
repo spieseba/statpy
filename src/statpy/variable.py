@@ -553,18 +553,20 @@ class Variable:
     # ---------------------------------------------------------------------------
 
     def least_squares_fit(self, model: least_squares.Model, fit_range: ArrayLike, initial_parameters: ArrayLike, *,
-                          weight_matrix: ArrayLike, numba_model: least_squares.Model | None = None,
-                          tolerance: float = 1e-4, max_calls: int | None = None) -> least_squares.ModelFit:
-        """Least-squares fit of the jnp function ``model(fit_range, parameters)``, e.g. from
-        ``statpy.qcd.correlator.models``, to the central value at the component indices ``fit_range`` with symmetric
-        positive-definite ``weight_matrix``; refit each replica central value and jackknife and bootstrap replicate
-        present, starting from the central parameters, with the same ``weight_matrix``.
+                          weight_matrix: ArrayLike,
+                          minimizer: Literal["migrad", "levenberg-marquardt"] = "migrad",
+                          numba_model: least_squares.Model | None = None,
+                          tolerance: float | None = None, max_calls: int | None = None) -> least_squares.ModelFit:
+        """Least-squares fit of the jnp function ``model(fit_range, parameters)`` to the central value at
+        ``fit_range`` with symmetric positive-definite ``weight_matrix``, refitting each replica and replicate from the
+        central parameters.
 
-        ``numba_model``, the same function in numba, e.g. from ``statpy.qcd.correlator.numba_models``, replaces
-        ``model`` in the fits to speed them up. Fluctuations and external inputs are propagated with ``model``.
-        Observations are not used. Returns a ``ModelFit``; its parameters have this variable's layout.
-        ``tolerance`` is Migrad's; its default of 0.1 makes jackknife refits too small at large sample sizes.
+        ``minimizer`` (``"migrad"`` or ``"levenberg-marquardt"``), ``tolerance`` and ``max_calls`` are passed to
+        ``least_squares.least_squares_fit``; ``numba_model`` speeds up ``"migrad"`` fits. Fluctuations and external
+        inputs are propagated with ``model``; observations are unused.
         """
+        if minimizer == "levenberg-marquardt" and numba_model is not None:
+            raise ValueError('least_squares_fit: numba_model cannot be used with minimizer="levenberg-marquardt"')
         if self.central_value.ndim != 1:
             raise ValueError(f"least_squares_fit: variable must be 1-D, got {self.central_value.ndim}-D")
         fit_range = np.asarray(fit_range)
@@ -581,7 +583,8 @@ class Variable:
                           if numba_model is not None else None)
         without_obs = self if self.observations is None else type(self)(**(vars(self) | {"observations": None}))
         fit = least_squares.least_squares_fit(residual, without_obs[fit_range], initial_parameters=initial_parameters,
-                                              numba_residual=numba_residual, tolerance=tolerance, max_calls=max_calls)
+                                              minimizer=minimizer, numba_residual=numba_residual,
+                                              tolerance=tolerance, max_calls=max_calls)
         return least_squares.ModelFit(fit.parameters, fit.chi2, fit.dof, fit.residual, fit.variables,
                                       model, fit_range, weight_matrix, self)
 
