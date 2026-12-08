@@ -1,6 +1,7 @@
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from types import EllipsisType
 from typing import TYPE_CHECKING, Literal, Self
 
 import jax
@@ -14,6 +15,8 @@ from statpy.statistics import core as statistics
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
+
+type _IndexItem = int | np.integer | slice | EllipsisType | None | np.ndarray | Sequence[int] | Sequence[bool]
 
 
 class Layout:
@@ -305,6 +308,35 @@ class Variable:
     # Transformations
     # ---------------------------------------------------------------------------
 
+    # Disable implicit iteration (for x in v, *v) that Python otherwise enables from __getitem__
+    __iter__ = None
+
+    def __getitem__(self, index: _IndexItem | tuple[_IndexItem, ...]) -> Self:
+        """Return a variable with the components selected by numpy ``index``."""
+        central_value = np.asarray(self.central_value[index])
+        trailing_index = (*index, slice(None)) if isinstance(index, tuple) else (index, slice(None))
+
+        def slice_rows(values: np.ndarray | None) -> np.ndarray | None:
+            if values is None:
+                return None
+            return np.moveaxis(np.moveaxis(values, 0, -1)[trailing_index], -1, 0)
+
+        external_inputs = {
+            name: ExternalInput(external.covariance,
+                                None if external.jacobian is None else external.jacobian[trailing_index])
+            for name, external in self.external_inputs.items()
+        }
+        return type(self)(
+            observations=slice_rows(self.observations),
+            layout=self.layout,
+            central_value=central_value,
+            replica_central_values=slice_rows(self.replica_central_values),
+            fluctuations=slice_rows(self.fluctuations),
+            jackknife_replicates=slice_rows(self.jackknife_replicates),
+            bootstrap_replicates=slice_rows(self.bootstrap_replicates),
+            external_inputs=external_inputs,
+        )
+
     @classmethod
     def derive(cls, func: Callable[..., np.ndarray | jax.Array], *variables: Variable,
                jacobians: Literal["jax"] | Sequence[np.ndarray] | None = "jax", use_vmap: bool = True,
@@ -318,7 +350,7 @@ class Variable:
         one jax batch, else in a loop. If jax cannot trace ``func`` (it needs jax.numpy), the loop is used and
         ``"jax"`` gives no fluctuations. Parts that cannot be propagated are dropped with a warning. External inputs
         are propagated with the same Jacobian; without it they are kept with ``jacobian=None``. ``central_value``, if
-        given, is used instead of evaluating ``func`` at the central values.
+        given, overrides ``func`` at the central values.
         """
         if isinstance(jacobians, str) and jacobians != "jax":
             raise ValueError(f'derive: jacobians must be "jax", a list of arrays or None, not {jacobians!r}')
@@ -522,7 +554,7 @@ class Variable:
 
     def least_squares_fit(self, model: least_squares.Model, fit_range: ArrayLike, initial_parameters: ArrayLike, *,
                           weight_matrix: ArrayLike, numba_model: least_squares.Model | None = None,
-                          tolerance: float = 1e-4, max_calls: int | None = None) -> least_squares.LeastSquaresFit:
+                          tolerance: float = 1e-4, max_calls: int | None = None) -> least_squares.ModelFit:
         """Least-squares fit of the jnp function ``model(fit_range, parameters)``, e.g. from
         ``statpy.qcd.correlator.models``, to the central value at the component indices ``fit_range`` with symmetric
         positive-definite ``weight_matrix``; refit each replica central value and jackknife and bootstrap replicate
@@ -530,7 +562,7 @@ class Variable:
 
         ``numba_model``, the same function in numba, e.g. from ``statpy.qcd.correlator.numba_models``, replaces
         ``model`` in the fits to speed them up. Fluctuations and external inputs are propagated with ``model``.
-        Observations are not used. Returns a ``LeastSquaresFit``; its parameters have this variable's layout.
+        Observations are not used. Returns a ``ModelFit``; its parameters have this variable's layout.
         ``tolerance`` is Migrad's; its default of 0.1 makes jackknife refits too small at large sample sizes.
         """
         if self.central_value.ndim != 1:
@@ -544,54 +576,14 @@ class Variable:
         if weight_matrix.shape != (len(fit_range), len(fit_range)):
             raise ValueError(f"least_squares_fit: weight_matrix has shape {weight_matrix.shape}, "
                              f"expected {(len(fit_range), len(fit_range))}")
-        weight_cholesky = least_squares.weight_cholesky(weight_matrix)
-
-        residual = least_squares.weighted_residual(model)
-        chi2_function = least_squares.chi2(
-            residual if numba_model is None else least_squares.weighted_residual(numba_model))
-
-        def objective(y: np.ndarray, parameters: np.ndarray) -> float:
-            return float(chi2_function(parameters, y, fit_range, weight_cholesky))
-
-        def exact_gradient(y: np.ndarray, parameters: np.ndarray) -> jax.Array:
-            return least_squares.chi2_gradient(residual, parameters, y, fit_range, weight_cholesky)
-
-        objective_gradient = exact_gradient if numba_model is None else None
-
-        parameters = least_squares.minimize(objective, self.central_value[fit_range], initial_parameters,
-                                            tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
-        chi2_value = objective(self.central_value[fit_range], parameters)
-        if not np.isfinite(chi2_value):
-            raise least_squares.ConvergenceError(f"least_squares_fit: non-finite chi^2 = {chi2_value}")
-        replica_central_values = fluctuations = jackknife_replicates = bootstrap_replicates = None
-        external_inputs = {}
-        if self.fluctuations is not None or self.external_inputs:
-            jacobian = least_squares.parameter_jacobian(
-                residual, parameters, self.central_value[fit_range], fit_range, weight_cholesky)
-            if self.fluctuations is not None:
-                fluctuations = gamma.project_fluctuations([jacobian], [self.fluctuations[:, fit_range]])
-            external_inputs = {
-                name: ExternalInput(external.covariance,
-                                    None if external.jacobian is None else jacobian @ external.jacobian[fit_range])
-                for name, external in self.external_inputs.items()}
-        if self.replica_central_values is not None:
-            replica_central_values = least_squares.fit_replicates(
-                objective, self.replica_central_values[:, fit_range], parameters,
-                tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
-        if self.jackknife_replicates is not None:
-            jackknife_replicates = least_squares.fit_replicates(
-                objective, self.jackknife_replicates[:, fit_range], parameters,
-                tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
-        if self.bootstrap_replicates is not None:
-            bootstrap_replicates = least_squares.fit_replicates(
-                objective, self.bootstrap_replicates[:, fit_range], parameters,
-                tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
-        fitted = Variable.from_results(layout=self.layout, central_value=parameters,
-                                       replica_central_values=replica_central_values,
-                                       fluctuations=fluctuations,
-                                       jackknife_replicates=jackknife_replicates,
-                                       bootstrap_replicates=bootstrap_replicates, external_inputs=external_inputs)
-        return least_squares.LeastSquaresFit(fitted, chi2_value, dof, model, fit_range, weight_matrix, self)
+        residual = least_squares.weighted_residual(model, fit_range, weight_matrix=weight_matrix)
+        numba_residual = (least_squares.weighted_residual(numba_model, fit_range, weight_matrix=weight_matrix)
+                          if numba_model is not None else None)
+        without_obs = self if self.observations is None else type(self)(**(vars(self) | {"observations": None}))
+        fit = least_squares.least_squares_fit(residual, without_obs[fit_range], initial_parameters=initial_parameters,
+                                              numba_residual=numba_residual, tolerance=tolerance, max_calls=max_calls)
+        return least_squares.ModelFit(fit.parameters, fit.chi2, fit.dof, fit.residual, fit.variables,
+                                      model, fit_range, weight_matrix, self)
 
     # ---------------------------------------------------------------------------
     # Error analysis

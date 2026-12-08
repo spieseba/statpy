@@ -3,9 +3,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from numba import njit
+from scipy.linalg import block_diag
 
 from statpy.simulation import ar1
-from statpy.statistics import least_squares
+from statpy.statistics import bootstrap, least_squares
 from statpy.variable import Layout, Variable
 
 T = np.arange(10)
@@ -48,12 +49,11 @@ def test_parameter_jacobian_matches_exact_reference_at_zero_residual():
     y = np.asarray(_jnp_model(T, TRUE_P))
     a = np.random.default_rng(0).normal(size=(len(T), len(T)))
     weight_matrix = a @ a.T + np.eye(len(T))
-    weight_cholesky = least_squares.weight_cholesky(weight_matrix)
-    residual = least_squares.weighted_residual(_jnp_model)
+    residual = least_squares.weighted_residual(_jnp_model, T, weight_matrix=weight_matrix)
     J = np.stack([np.exp(-TRUE_P[1] * T), -TRUE_P[0] * T * np.exp(-TRUE_P[1] * T)], axis=1)
     expected = np.linalg.solve(J.T @ weight_matrix @ J, J.T @ weight_matrix)
-    np.testing.assert_allclose(least_squares.parameter_jacobian(residual, TRUE_P, y, T, weight_cholesky), expected,
-                               rtol=1e-12)
+    (jacobian,) = least_squares.parameter_jacobians(residual, TRUE_P, y)
+    np.testing.assert_allclose(jacobian, expected, rtol=1e-12)
 
 
 @pytest.mark.parametrize("numba_model", [None, _model])
@@ -97,3 +97,32 @@ def test_fit_fluctuations_match_exact_error_and_tau_int():
     error = np.sqrt(2 * (tau_shared * v_shared + tau_own * v_own) / num_configurations)
     assert np.all(np.abs(result.tau_int["test"] - tau_int) < 3 * result.error_tau_int["test"])
     assert np.all(np.abs(result.error - error) < 3 * result.error_of_error)
+
+
+def test_multi_variable_linear_fit_matches_gls():
+    """Linear fit across two Variables on different ensembles matches p_hat = K z, Cov(p_hat) = K C K^T,
+    and chi2_exp = dof at W = C^-1."""
+    rng = np.random.default_rng(7)
+    n1, n2, n_boot = 120, 90, 50
+    y1 = Variable.from_data(1.0 + 0.1 * ar1.generate_chains(np.full(4, 1.5), n1, rng), Layout("ens1", np.arange(n1)),
+                            bootstrap.generate_bootstrap_indices(n_boot, n1, rng))
+    y2 = Variable.from_data(2.0 + 0.1 * ar1.generate_chains(np.full(3, 2.0), n2, rng), Layout("ens2", np.arange(n2)),
+                            bootstrap.generate_bootstrap_indices(n_boot, n2, rng))
+
+    X = rng.normal(size=(7, 2))
+    C_jk = block_diag(y1.jackknife_covariance(), y2.jackknife_covariance())
+    W = np.linalg.inv(C_jk)
+    U = least_squares.weight_cholesky(W)
+    K = np.linalg.solve(X.T @ W @ X, X.T @ W)
+
+    fit = least_squares.least_squares_fit(lambda p, a, b: U @ (X @ p - jnp.concatenate([a, b])),
+                                          y1, y2, initial_parameters=[0.0, 0.0], tolerance=1e-8)
+
+    z = np.concatenate([y1.central_value, y2.central_value])
+    np.testing.assert_allclose(fit.parameters.central_value, K @ z, rtol=1e-6)
+    np.testing.assert_allclose(fit.parameters.total_covariance("jackknife"), K @ C_jk @ K.T, rtol=1e-5, atol=1e-10)
+    p_gls = Variable.derive(lambda a, b: jnp.asarray(K) @ jnp.concatenate([a, b]), y1, y2)
+    for method in ("gamma", "bootstrap"):
+        np.testing.assert_allclose(fit.parameters.total_covariance(method), p_gls.total_covariance(method),
+                                   rtol=1e-5, atol=1e-10)
+    np.testing.assert_allclose(fit.goodness_of_fit("jackknife").chi2_exp, fit.dof, rtol=1e-12)

@@ -41,10 +41,10 @@ def test_residual_jacobian_matches_bruno_sommer_matrix():
     n = len(T)
     W = _random_spd(rng, n)
     C = _random_spd(rng, n)
-    residual = least_squares.weighted_residual(_jnp_model)
+    residual = least_squares.weighted_residual(_jnp_model, T, weight_matrix=W)
     y = np.asarray(_jnp_model(T, TRUE_P))
 
-    J_r = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(W))
+    (J_r,) = least_squares.projected_residual_jacobians(residual, TRUE_P, y)
     expected = _bruno_sommer_matrix(W, _model_jacobian(T, TRUE_P))
 
     dof = n - len(TRUE_P)
@@ -56,7 +56,8 @@ def test_residual_jacobian_matches_bruno_sommer_matrix():
                                np.sqrt(2.0 * np.trace(mc_matrix @ mc_matrix)), rtol=1e-12)
 
     # Correlated fit (W = C^-1) gives projected covariance I_dof (trace == dof, std == sqrt(2 dof))
-    J_r_corr = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(np.linalg.inv(C)))
+    residual_corr = least_squares.weighted_residual(_jnp_model, T, weight_matrix=np.linalg.inv(C))
+    (J_r_corr,) = least_squares.projected_residual_jacobians(residual_corr, TRUE_P, y)
     np.testing.assert_allclose(J_r_corr @ C @ J_r_corr.T, np.eye(dof), rtol=1e-12, atol=1e-12)
     np.testing.assert_allclose(least_squares.chi2_std(J_r_corr @ C @ J_r_corr.T), np.sqrt(2.0 * dof), rtol=1e-12)
 
@@ -67,9 +68,9 @@ def test_gamma_residual_covariance_matches_explicit_cross_covariance():
     rng = np.random.default_rng(1)
     n = len(T)
     W = _random_spd(rng, n)
-    residual = least_squares.weighted_residual(_jnp_model)
+    residual = least_squares.weighted_residual(_jnp_model, T, weight_matrix=W)
     y = np.asarray(_jnp_model(T, TRUE_P))
-    J_r = least_squares.projected_residual_jacobian(residual, TRUE_P, y, T, least_squares.weight_cholesky(W))
+    (J_r,) = least_squares.projected_residual_jacobians(residual, TRUE_P, y)
     bruno_sommer = _bruno_sommer_matrix(W, _model_jacobian(T, TRUE_P))
 
     # Two ensembles: ens1 has two replicas with a gap; ens2 has one replica and different S
@@ -92,7 +93,8 @@ def test_gamma_residual_covariance_matches_explicit_cross_covariance():
     replicas = np.concatenate([replicas1, replicas2])
     S = {"ens1": 1.5, "ens2": 2.0}
 
-    cov, error_chi2_exp = least_squares.gamma_residual_covariance(fluctuations, J_r, ensembles, times, replicas, S=S)
+    cov, error_chi2_exp = least_squares.gamma_residual_covariance([fluctuations], [J_r], ensembles, times, replicas,
+                                                                  S=S)
 
     # Naive Bruno-Sommer covariance using the full n x n lag cross-covariance Gamma_y(t)
     expected_chi2_exp = 0.0
@@ -128,9 +130,9 @@ def test_gamma_residual_covariance_matches_gamma_error_analysis_for_dof_one():
     rng = np.random.default_rng(2)
     t = T[:3]  # 3 points, 2 parameters -> dof = 1
     W = _random_spd(rng, len(t))
-    residual = least_squares.weighted_residual(_jnp_model)
+    residual = least_squares.weighted_residual(_jnp_model, t, weight_matrix=W)
     y = np.asarray(_jnp_model(t, TRUE_P))
-    J_r = least_squares.projected_residual_jacobian(residual, TRUE_P, y, t, least_squares.weight_cholesky(W))
+    (J_r,) = least_squares.projected_residual_jacobians(residual, TRUE_P, y)
     assert J_r.shape == (1, len(t))
 
     f1 = ar1.generate_chains(np.array([2.0, 3.0, 1.5]), 400, rng)
@@ -142,7 +144,7 @@ def test_gamma_residual_covariance_matches_gamma_error_analysis_for_dof_one():
     times = np.concatenate([np.arange(len(f1)), np.arange(len(f2))])
     replicas = np.zeros(len(fluctuations), dtype=int)
 
-    cov, error_chi2_exp = least_squares.gamma_residual_covariance(fluctuations, J_r, ensembles, times, replicas)
+    cov, error_chi2_exp = least_squares.gamma_residual_covariance([fluctuations], [J_r], ensembles, times, replicas)
     ref = gamma.error_analysis((fluctuations @ J_r.T)[:, 0], ensembles, times, replicas, S=1.5)
 
     assert cov.shape == (1, 1)

@@ -52,15 +52,13 @@ class GoodnessOfFit:
 
 @dataclass(frozen=True)
 class LeastSquaresFit:
-    """Least-squares fit result: parameters as a Variable, chi^2 and degrees of freedom, and the model, fit range,
-    weight matrix and data."""
+    """Least-squares fit result: parameters as a Variable, chi^2 and degrees of freedom, and the residual and
+    input variables."""
     parameters: Variable
     chi2: float
     dof: int
-    model: Model
-    fit_range: np.ndarray
-    weight_matrix: np.ndarray
-    data: Variable
+    residual: Residual
+    variables: tuple[Variable, ...]
 
     def goodness_of_fit(self, method: Literal["gamma", "jackknife", "bootstrap"] = "gamma",
                         S: float | Mapping[str, float] = 1.5,
@@ -68,29 +66,44 @@ class LeastSquaresFit:
         """Return the Bruno-Sommer expected chi^2, its Monte Carlo error, the chi^2 standard deviation, the generalized
         chi^2 p-value and the standard chi^2(dof) p-value, from the residual covariance of ``method`` ("gamma" at
         ``S``, "jackknife" at ``bin_size`` or "bootstrap", including external inputs)."""
+        from statpy.variable import Variable
+
         if method not in ("gamma", "jackknife", "bootstrap"):
             raise ValueError(f"method must be gamma, jackknife or bootstrap, got {method!r}")
-        residual_jac = projected_residual_jacobian(
-            weighted_residual(self.model), self.parameters.central_value, self.data.central_value[self.fit_range],
-            self.fit_range, weight_cholesky(self.weight_matrix))
+        central_values = [variable.central_value for variable in self.variables]
+        residual_jacobians = projected_residual_jacobians(
+            self.residual, self.parameters.central_value, *central_values)
+        layout = self.parameters.layout
         if method == "gamma":
-            if self.data.fluctuations is None:
+            fluctuations = Variable._field_on_merged_layout(self.variables, "fluctuations", layout)
+            if fluctuations is None:
                 raise ValueError("goodness_of_fit: variable has no fluctuations")
-            layout = self.data.layout
             residual_cov, error_chi2_exp = gamma_residual_covariance(
-                self.data.fluctuations[:, self.fit_range], residual_jac, layout.ensembles,
+                fluctuations, residual_jacobians, layout.ensembles,
                 layout.monte_carlo_times, layout.replicas, S)
         elif method == "jackknife":
-            replicates = [rep[:, self.fit_range] for rep in self.data._jackknife_replicates(bin_size)]
-            residual_cov, error_chi2_exp = jackknife_residual_covariance(replicates, residual_jac)
+            by_variable = [dict(zip(v.layout.ensemble_names, v._jackknife_replicates(bin_size)))
+                           for v in self.variables]
+            ensemble_replicates = []
+            for name in layout.ensemble_names:
+                num_bins = next(len(by_ens[name]) for by_ens in by_variable if name in by_ens)
+                ensemble_replicates.append([
+                    by_ens[name] if name in by_ens
+                    else np.broadcast_to(v.central_value, (num_bins, *np.shape(v.central_value)))
+                    for v, by_ens in zip(self.variables, by_variable)
+                ])
+            residual_cov, error_chi2_exp = jackknife_residual_covariance(ensemble_replicates, residual_jacobians)
         else:
-            if self.data.bootstrap_replicates is None:
+            replicates = Variable._field_on_merged_layout(self.variables, "bootstrap_replicates", layout)
+            if replicates is None:
                 raise ValueError("goodness_of_fit: variable has no bootstrap replicates")
-            residual_cov = bootstrap.covariance(self.data.bootstrap_replicates[:, self.fit_range] @ residual_jac.T)
+            residual_cov = bootstrap.covariance(gamma.project_fluctuations(residual_jacobians, replicates))
             error_chi2_exp = np.nan
-        if method != "bootstrap" and self.data.external_inputs:
-            grid = np.ix_(self.fit_range, self.fit_range)
-            residual_cov = residual_cov + residual_jac @ self.data.external_covariance()[grid] @ residual_jac.T
+        if method != "bootstrap":
+            for name, external in Variable._derive_external_inputs(self.variables, residual_jacobians).items():
+                if external.jacobian is None:
+                    raise ValueError(f"variable has no Jacobian for the external input {name}")
+                residual_cov = residual_cov + external.jacobian @ external.covariance @ external.jacobian.T
         return GoodnessOfFit(
             chi2_exp=expected_chi2(residual_cov),
             error_chi2_exp=error_chi2_exp,
@@ -99,17 +112,18 @@ class LeastSquaresFit:
             chi2_p_value=chi2_p_value(self.chi2, self.dof),
         )
 
+    def _summary_header(self) -> dict[str, str]:
+        n_par = np.size(self.parameters.central_value)
+        n_res = self.dof + n_par
+        return {"residuals": f"{n_res}; {n_par} parameter{'s' if n_par != 1 else ''}"}
+
     def summarize(self, gamma_S: float | Mapping[str, float] = 1.5, jackknife_bin_size: int | Mapping[str, int] = 1,
                   components: Mapping[str, int | tuple[int, ...]] | Iterable[int | tuple[int, ...]] | None = None, *,
                   method: Literal["gamma", "jackknife", "bootstrap"] | None = None) -> None:
-        """Print the fit range, Bruno-Sommer chi^2/chi2_exp and p-value, and standard chi^2/dof and p-value, then
+        """Print the fit size, Bruno-Sommer chi^2/chi2_exp and p-value, and standard chi^2/dof and p-value, then
         ``parameters.summarize(gamma_S, jackknife_bin_size, components, method=method)``."""
-        fit_method = method if method is not None else next(iter(self.data.total_error_methods), None)
-        intervals = np.split(self.fit_range, np.flatnonzero(np.diff(self.fit_range) != 1) + 1)
-        ranges = ", ".join(str(iv[0]) if len(iv) == 1 else f"{iv[0]}..{iv[-1]}" for iv in intervals)
-        n_pts, n_par = len(self.fit_range), np.size(self.parameters.central_value)
-        fields = {"fit range": f"{ranges} ({n_pts} point{'s' if n_pts != 1 else ''}); "
-                               f"{n_par} parameter{'s' if n_par != 1 else ''}"}
+        fit_method = method if method is not None else next(iter(self.parameters.total_error_methods), None)
+        fields = self._summary_header()
         if fit_method is not None:
             gof = self.goodness_of_fit(fit_method, S=gamma_S, bin_size=jackknife_bin_size)
             exp_text = (log.format_paren(gof.chi2_exp, gof.error_chi2_exp)
@@ -122,18 +136,36 @@ class LeastSquaresFit:
         log.print_fields(fields)
         self.parameters.summarize(gamma_S, jackknife_bin_size, components, method=method)
 
+
+@dataclass(frozen=True)
+class ModelFit(LeastSquaresFit):
+    """1-D model fit result: a ``LeastSquaresFit`` with the model, fit range, weight matrix and data."""
+    model: Model
+    fit_range: np.ndarray
+    weight_matrix: np.ndarray
+    data: Variable
+
+    def _summary_header(self) -> dict[str, str]:
+        intervals = np.split(self.fit_range, np.flatnonzero(np.diff(self.fit_range) != 1) + 1)
+        ranges = ", ".join(str(iv[0]) if len(iv) == 1 else f"{iv[0]}..{iv[-1]}" for iv in intervals)
+        n_pts, n_par = len(self.fit_range), np.size(self.parameters.central_value)
+        return {"fit range": f"{ranges} ({n_pts} point{'s' if n_pts != 1 else ''}); "
+                             f"{n_par} parameter{'s' if n_par != 1 else ''}"}
+
     def plot(self, ax: Axes, error: Literal["gamma", "jackknife", "bootstrap"] = "gamma",
              plot_range: ArrayLike | None = None) -> Axes:
         """Plot the data at the indices ``plot_range`` (default all) with ``error`` bars into ``ax``, and the fitted
         model with its ``error`` band on the part of the fit range inside ``plot_range``."""
+        from statpy.variable import Variable
+
         indices = np.arange(len(self.data.central_value)) if plot_range is None else np.asarray(plot_range)
-        points = ax.errorbar(indices, self.data.central_value[indices], _variable_error(self.data, error)[indices], fmt="o",
-                             markersize=5, markeredgecolor="white", markeredgewidth=0.6, elinewidth=1, capsize=3, zorder=3,
-                             label=f"data ({error})")
+        points = ax.errorbar(indices, self.data.central_value[indices], np.sqrt(self.data.total_variance(error))[indices],
+                             fmt="o", markersize=5, markeredgecolor="white", markeredgewidth=0.6, elinewidth=1,
+                             capsize=3, zorder=3, label=f"data ({error})")
         color = points[0].get_color()
-        prediction = self.parameters.derive(lambda parameters: self.model(self.fit_range, parameters), self.parameters)
+        prediction = Variable.derive(lambda parameters: self.model(self.fit_range, parameters), self.parameters)
         in_plot = np.isin(self.fit_range, indices)
-        x, y, band = self.fit_range[in_plot], prediction.central_value[in_plot], _variable_error(prediction, error)[in_plot]
+        x, y, band = self.fit_range[in_plot], prediction.central_value[in_plot], np.sqrt(prediction.total_variance(error))[in_plot]
         # NaN at jumps of the fit range, so the line and band break there
         jumps = np.flatnonzero(np.diff(x) > np.diff(self.fit_range).min()) + 1
         x, y, band = (np.insert(values, jumps, np.nan) for values in (x.astype(float), y, band))
@@ -149,9 +181,62 @@ class LeastSquaresFit:
         return ax
 
 
-def _variable_error(variable: Variable, error: str) -> np.ndarray:
-    """Return the ``"gamma"``, ``"jackknife"`` or ``"bootstrap"`` error of ``variable``; raises ``ValueError`` if absent."""
-    return np.sqrt(variable.total_variance(error))
+# ---------------------------------------------------------------------------
+# Least-squares fit
+# ---------------------------------------------------------------------------
+
+def least_squares_fit(residual: Residual, *variables: Variable, initial_parameters: ArrayLike,
+                      numba_residual: Residual | None = None, tolerance: float = 1e-4,
+                      max_calls: int | None = None) -> LeastSquaresFit:
+    """Least-squares fit of the 1-D jnp function ``r = residual(parameters, *xs)``, minimizing ``r @ r`` at the central
+    values of ``variables``; refit each replica central value and jackknife and bootstrap replicate present, starting
+    from the central parameters.
+
+    ``numba_residual``, the same function in numba, replaces ``residual`` in the fits to speed them up. Bind fixed
+    arrays across repeated fits with ``functools.partial`` so compiled code is reused. Fluctuations and external
+    inputs are propagated with ``residual``. Returns a ``LeastSquaresFit``. ``tolerance`` is Migrad's.
+    """
+    from statpy.variable import Variable
+
+    if not variables:
+        raise ValueError("least_squares_fit: needs at least one Variable")
+    initial_parameters = np.asarray(initial_parameters, dtype=float)
+    if initial_parameters.ndim != 1:
+        raise ValueError(f"least_squares_fit: initial_parameters must be 1-D, got {initial_parameters.ndim}-D")
+    central_values = [variable.central_value for variable in variables]
+    initial_residual = np.asarray(residual(initial_parameters, *central_values))
+    if initial_residual.ndim != 1:
+        raise ValueError(f"least_squares_fit: residual must be 1-D, got {initial_residual.ndim}-D")
+    dof = len(initial_residual) - len(initial_parameters)
+    if dof <= 0:
+        raise ValueError(f"least_squares_fit: {len(initial_residual)} residuals for "
+                         f"{len(initial_parameters)} parameters, dof = {dof}")
+
+    chi2_function = chi2(residual if numba_residual is None else numba_residual)
+
+    def objective(parameters: np.ndarray, *args: np.ndarray) -> float:
+        return float(chi2_function(parameters, *args))
+
+    def exact_gradient(parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
+        return chi2_gradient(residual, parameters, *args)
+
+    objective_gradient = exact_gradient if numba_residual is None else None
+    parameters = minimize(objective, *central_values, initial_parameters=initial_parameters,
+                          tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
+    chi2_value = objective(parameters, *central_values)
+    if not np.isfinite(chi2_value):
+        raise ConvergenceError(f"least_squares_fit: non-finite chi^2 = {chi2_value}")
+
+    def fit_replicate(*xs: np.ndarray) -> np.ndarray:
+        return minimize(objective, *xs, initial_parameters=parameters,
+                        tolerance=tolerance, max_calls=max_calls, objective_gradient=objective_gradient)
+
+    need_jacobians = all(v.fluctuations is not None for v in variables) or any(v.external_inputs for v in variables)
+    # () instead of None so derive still warns when only some inputs have fluctuations
+    jacobians = parameter_jacobians(residual, parameters, *central_values) if need_jacobians else ()
+    fitted = Variable.derive(fit_replicate, *variables, jacobians=jacobians, use_vmap=False, central_value=parameters)
+
+    return LeastSquaresFit(fitted, chi2_value, dof, residual, variables)
 
 
 # ---------------------------------------------------------------------------
@@ -196,38 +281,33 @@ def weight_cholesky(weight_matrix: ArrayLike) -> np.ndarray:
 # Minimization
 # ---------------------------------------------------------------------------
 
-@functools.cache
-def weighted_residual(model: Model) -> Residual:
-    """Return ``residual(parameters, y, x, weight_cholesky) = weight_cholesky @ (model(x, parameters) - y)``,
+def weighted_residual(model: Model, x: ArrayLike, *, weight_matrix: ArrayLike) -> Residual:
+    """Return ``residual(parameters, y) = weight_cholesky @ (model(x, parameters) - y)``,
     compiled with numba for a numba ``model``."""
-    def residual(parameters: np.ndarray, y: np.ndarray, x: np.ndarray,
-                 weight_cholesky: np.ndarray) -> np.ndarray | jax.Array:
-        return weight_cholesky @ (model(x, parameters) - y)
-    return njit(residual) if isinstance(model, CPUDispatcher) else residual
+    return functools.partial(_weighted_kernel(model), np.asarray(x), weight_cholesky(weight_matrix))
 
 
-@functools.cache
 def chi2(residual: Residual) -> Callable[..., np.ndarray | jax.Array]:
     """Return ``chi2(parameters, *args) = r @ r`` with ``r = residual(parameters, *args)``; compiled with numba for
     a numba ``residual``, otherwise with ``jax.jit``."""
-    def residual_chi2(parameters: np.ndarray, *args: np.ndarray) -> np.ndarray | jax.Array:
-        r = residual(parameters, *args)
-        return r @ r
-    return njit(residual_chi2) if isinstance(residual, CPUDispatcher) else jax.jit(residual_chi2)
+    if isinstance(residual, functools.partial):
+        # Compile r @ r once on the underlying function and re-bind the fixed arguments
+        return functools.partial(_chi2_kernel(residual.func), *residual.args, **residual.keywords)
+    return _chi2_kernel(residual)
 
 
-@jax.jit(static_argnums=0)
 def chi2_gradient(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
     """Return d chi2 / dp, shape (parameters,), compiled once per residual function and input shapes."""
-    return jax.grad(chi2(residual))(parameters, *args)
+    return _chi2_gradient(_as_jax_callable(residual), parameters, *args)
 
 
-def minimize(objective: Callable[[np.ndarray, np.ndarray], float], y: np.ndarray, initial_parameters: np.ndarray, *,
-             tolerance: float | None, max_calls: int | None, objective_gradient: Callable[[np.ndarray, np.ndarray], np.ndarray | jax.Array] | None) -> np.ndarray:
-    """Return the parameters minimizing ``objective(y, parameters)`` with Migrad, starting from
+def minimize(objective: Callable[..., float], *args: np.ndarray, initial_parameters: np.ndarray,
+             tolerance: float | None, max_calls: int | None,
+             objective_gradient: Callable[..., np.ndarray | jax.Array] | None) -> np.ndarray:
+    """Return the parameters minimizing ``objective(parameters, *args)`` with Migrad, starting from
     ``initial_parameters``."""
-    grad = (lambda parameters: objective_gradient(y, parameters)) if objective_gradient is not None else None
-    minuit = Minuit(lambda parameters: objective(y, parameters), initial_parameters, grad=grad)  # pyrefly: ignore[bad-argument-type]  # iminuit types fcn with float arguments only
+    grad = (lambda parameters: objective_gradient(parameters, *args)) if objective_gradient is not None else None
+    minuit = Minuit(lambda parameters: objective(parameters, *args), initial_parameters, grad=grad)  # pyrefly: ignore[bad-argument-type]  # iminuit types fcn with float arguments only
     minuit.tol = tolerance
     minuit.migrad(ncall=max_calls)
     if not minuit.valid:
@@ -238,13 +318,42 @@ def minimize(objective: Callable[[np.ndarray, np.ndarray], float], y: np.ndarray
     return parameters
 
 
-def fit_replicates(objective: Callable[[np.ndarray, np.ndarray], float], replicates: np.ndarray,
-                   initial_parameters: np.ndarray, *, tolerance: float | None, max_calls: int | None,
-                   objective_gradient: Callable[[np.ndarray, np.ndarray], np.ndarray | jax.Array] | None) -> np.ndarray:
-    """Return the parameters minimizing ``objective`` for each replicate, each fit starting from ``initial_parameters``."""
-    fitted = [minimize(objective, y, initial_parameters, tolerance=tolerance, max_calls=max_calls,
-                       objective_gradient=objective_gradient) for y in replicates]
-    return np.array(fitted).reshape(len(replicates), len(initial_parameters))
+# Fixed arrays (x, weight_chol) come first so weighted_residual can bind them with functools.partial
+# while compiling one kernel per model.
+@functools.cache
+def _weighted_kernel(model: Model) -> Residual:
+    def kernel(x: np.ndarray, weight_chol: np.ndarray, parameters: np.ndarray,
+               y: np.ndarray) -> np.ndarray | jax.Array:
+        return weight_chol @ (model(x, parameters) - y)
+    return njit(kernel) if isinstance(model, CPUDispatcher) else kernel
+
+
+# Bounded cache so repeated one-off closures do not accumulate in memory.
+@functools.lru_cache(maxsize=128)
+def _chi2_kernel(func: Residual) -> Callable[..., np.ndarray | jax.Array]:
+    def residual_chi2(*args: np.ndarray) -> np.ndarray | jax.Array:
+        r = func(*args)
+        return r @ r
+    return njit(residual_chi2) if isinstance(func, CPUDispatcher) else jax.jit(residual_chi2)
+
+
+@jax.jit
+def _chi2_gradient(residual: jax.tree_util.Partial, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
+    """d(r @ r)/dp for a JAX-pytree ``residual``, compiled once per underlying function and array shapes."""
+    def residual_chi2(p: np.ndarray, *xs: np.ndarray) -> np.ndarray | jax.Array:
+        r = residual(p, *xs)
+        return r @ r
+    return jax.grad(residual_chi2)(parameters, *args)
+
+
+def _as_jax_callable(func: Residual) -> jax.tree_util.Partial:
+    """Convert ``func`` (or ``functools.partial``) to ``jax.tree_util.Partial``: ``@jax.jit`` caches on the
+    underlying function and passes any bound arrays dynamically without differentiating them."""
+    if isinstance(func, jax.tree_util.Partial):
+        return func
+    if isinstance(func, functools.partial):
+        return jax.tree_util.Partial(func.func, *func.args, **func.keywords)
+    return jax.tree_util.Partial(func)
 
 
 # ---------------------------------------------------------------------------
@@ -265,37 +374,41 @@ def aic(chi2_value: float, dof: int, num_parameters: int) -> float:
     return chi2_value - dof + num_parameters
 
 
-@jax.jit(static_argnums=0)
-def _residual_derivatives(residual: Residual, parameters: np.ndarray,
-                          *args: np.ndarray) -> tuple[jax.Array, jax.Array]:
-    """Return partial derivatives d residual / dp, shape (residuals, parameters), and d residual / dy, shape
-    (residuals, data points), compiled once per residual function and input shapes."""
-    return jax.jacfwd(residual, argnums=(0, 1))(parameters, *args)
+@jax.jit
+def _residual_derivatives(residual: jax.tree_util.Partial, parameters: np.ndarray,
+                          *args: np.ndarray) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Return d residual / dp, shape (residuals, parameters), and per input k after ``parameters``
+    d residual / dx_k, shape (residuals,) + x_k.shape, compiled once per residual function and input shapes."""
+    derivatives = jax.jacrev(residual, argnums=tuple(range(1 + len(args))))(parameters, *args)
+    return derivatives[0], derivatives[1:]
 
 
-def projected_residual_jacobian(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> np.ndarray:
-    """Return ``Q_perp^T (d residual / dy)`` (shape: dof, data points) at ``parameters``: how the ``dof``
-    orthogonal residual modes at the best fit change when the data ``y`` (``args[0]``) fluctuate, at zero residual
-    (dropping ``r * d^2 r / dp^2``).
+def projected_residual_jacobians(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> list[np.ndarray]:
+    """Return ``Q_perp^T (d residual / dx_k)``, shape (dof,) + arg.shape, for each argument after ``parameters``:
+    how the ``dof`` orthogonal residual modes at the best fit ``parameters`` change when the inputs fluctuate, at zero
+    residual (dropping ``r * d^2 r / dp^2``).
 
     Computed from complete QR ``d residual / dp = [Q_parallel, Q_perp] R``. For ``weighted_residual`` (``U^T U = W``),
     ``J_r^T J_r = U^T (I - P) U = W - W J (J^T W J)^-1 J^T W`` (Bruno-Sommer arXiv:2209.14188).
     """
-    parameter_jac, data_jac = _residual_derivatives(residual, parameters, *args)
-    j_p = np.asarray(parameter_jac)
+    parameter_jacobian, data_jacobians = _residual_derivatives(_as_jax_callable(residual), parameters, *args)
+    j_p = np.asarray(parameter_jacobian)
     q, _ = np.linalg.qr(j_p, mode="complete")
-    return q[:, j_p.shape[1]:].T @ np.asarray(data_jac)
+    q_perp_T = q[:, j_p.shape[1]:].T
+    return [np.tensordot(q_perp_T, np.asarray(j_d), axes=1) for j_d in data_jacobians]
 
 
-def gamma_residual_covariance(fluctuations: np.ndarray, residual_jac: np.ndarray, ensembles: NDArray[np.str_],
-                              monte_carlo_times: NDArray[np.integer], replicas: NDArray[np.integer],
+def gamma_residual_covariance(fluctuations: Sequence[np.ndarray], residual_jacobians: Sequence[np.ndarray],
+                              ensembles: NDArray[np.str_], monte_carlo_times: NDArray[np.integer],
+                              replicas: NDArray[np.integer],
                               S: float | Mapping[str, float] = 1.5) -> tuple[np.ndarray, float]:
-    """Return ``(covariance, error_chi2_exp)`` for the projected residuals ``fluctuations @ residual_jac.T``:
-    the ``(dof, dof)`` gamma-method covariance summed over ensembles (using one 1D trace window ``W_e`` per
-    ensemble), and the error ``sqrt(sum_e 2 (2 W_e + 1) / N_e * Tr(C_e^2))`` of ``chi2_exp = Tr(covariance)``
-    (Bruno-Sommer arXiv:2209.14188). ``residual_jac`` is from ``projected_residual_jacobian``."""
-    projected = fluctuations @ residual_jac.T
-    dof = residual_jac.shape[0]
+    """Return ``(covariance, error_chi2_exp)`` for the projected residuals
+    ``gamma.project_fluctuations(residual_jacobians, fluctuations)``: the ``(dof, dof)`` gamma-method covariance
+    summed over ensembles (using one 1D trace window ``W_e`` per ensemble), and the error
+    ``sqrt(sum_e 2 (2 W_e + 1) / N_e * Tr(C_e^2))`` of ``chi2_exp = Tr(covariance)`` (Bruno-Sommer arXiv:2209.14188).
+    ``residual_jacobians`` is from ``projected_residual_jacobians``."""
+    projected = gamma.project_fluctuations(residual_jacobians, fluctuations)
+    dof = projected.shape[1]
     covariance = np.zeros((dof, dof))
     variance_chi2_exp = 0.0
     if dof == 0:
@@ -316,19 +429,20 @@ def gamma_residual_covariance(fluctuations: np.ndarray, residual_jac: np.ndarray
     return covariance, float(np.sqrt(variance_chi2_exp))
 
 
-def jackknife_residual_covariance(ensemble_replicates: Sequence[np.ndarray],
-                                  residual_jac: np.ndarray) -> tuple[np.ndarray, float]:
-    """Return ``(covariance, error_chi2_exp)`` for the projected jackknife replicates ``replicates_e @ residual_jac.T``:
-    the ``(dof, dof)`` jackknife covariance summed over ensembles, and the error
-    ``sqrt(sum_e 2 / N_{B,e} * Tr(C_e^2))`` of ``chi2_exp = Tr(covariance)`` (Bruno-Sommer arXiv:2209.14188, eq. D.7).
-    ``residual_jac`` is from ``projected_residual_jacobian``."""
-    dof = residual_jac.shape[0]
+def jackknife_residual_covariance(ensemble_replicates: Sequence[Sequence[np.ndarray]],
+                                  residual_jacobians: Sequence[np.ndarray]) -> tuple[np.ndarray, float]:
+    """Return ``(covariance, error_chi2_exp)`` for the per-ensemble projected jackknife replicates
+    ``gamma.project_fluctuations(residual_jacobians, replicates_e)``: the ``(dof, dof)`` jackknife covariance summed
+    over ensembles, and the error ``sqrt(sum_e 2 / N_{B,e} * Tr(C_e^2))`` of ``chi2_exp = Tr(covariance)``
+    (Bruno-Sommer arXiv:2209.14188, eq. D.7). ``residual_jacobians`` is from ``projected_residual_jacobians``."""
+    dof = residual_jacobians[0].shape[0]
     covariance = np.zeros((dof, dof))
     variance_chi2_exp = 0.0
     for replicates_e in ensemble_replicates:
-        c_e = jackknife.covariance(replicates_e @ residual_jac.T)
+        projected_e = gamma.project_fluctuations(residual_jacobians, replicates_e)
+        c_e = jackknife.covariance(projected_e)
         covariance += c_e
-        variance_chi2_exp += 2.0 / len(replicates_e) * float(np.sum(c_e ** 2))
+        variance_chi2_exp += 2.0 / len(projected_e) * float(np.sum(c_e ** 2))
     return covariance, float(np.sqrt(variance_chi2_exp))
 
 
@@ -425,40 +539,49 @@ def _imhof_integral(lam: np.ndarray, w: float) -> float:
 # Error propagation
 # ---------------------------------------------------------------------------
 
-@jax.jit(static_argnums=0)
-def _chi2_second_derivatives(residual: Residual, parameters: np.ndarray,
-                             *args: np.ndarray) -> tuple[jax.Array, jax.Array]:
-    """Return d^2 chi2 / dp^2, shape (parameters, parameters), and d^2 chi2 / dp dy, shape (parameters, data points),
-    compiled once per residual function and input shapes."""
-    chi2_function = chi2(residual)
-    hessian = jax.hessian(chi2_function)(parameters, *args)
-    mixed_derivatives = jax.jacfwd(jax.grad(chi2_function), argnums=1)(parameters, *args)
+@jax.jit
+def _chi2_second_derivatives(residual: jax.tree_util.Partial, parameters: np.ndarray,
+                             *args: np.ndarray) -> tuple[jax.Array, tuple[jax.Array, ...]]:
+    """Return d^2 chi2 / dp^2, shape (parameters, parameters), and per input k after ``parameters``
+    d^2 chi2 / dp dx_k, shape (parameters,) + x_k.shape, compiled once per residual function and input shapes."""
+    def residual_chi2(p: np.ndarray, *xs: np.ndarray) -> np.ndarray | jax.Array:
+        r = residual(p, *xs)
+        return r @ r
+    hessian = jax.hessian(residual_chi2)(parameters, *args)
+    mixed_derivatives = jax.jacrev(jax.grad(residual_chi2), argnums=tuple(range(1, 1 + len(args))))(parameters, *args)
     return hessian, mixed_derivatives
 
 
-def parameter_jacobian(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> np.ndarray:
-    """Return the Jacobian of the fitted ``parameters`` with respect to the first argument after ``parameters``, shape
-    (parameters, data points), at the chi^2 minimum ``parameters``; ``residual`` must be traceable by JAX.
+def _invert_hessian(hessian: jax.Array) -> jax.Array:
+    """Return the inverse of ``hessian``, raising if it is not positive definite and warning if ill-conditioned."""
+    diagonal = jnp.diag(hessian)
+    if jnp.any(diagonal <= 0):
+        raise HessianNotPositiveDefiniteError(
+            f"parameter_jacobians: chi^2 Hessian has a non-positive diagonal: {diagonal}")
+    scaling = jnp.diag(1 / jnp.sqrt(diagonal))
+    eigenvalues, eigenvectors = jnp.linalg.eigh(scaling @ hessian @ scaling)  # unit diagonal
+    if eigenvalues[0] <= 0:
+        raise HessianNotPositiveDefiniteError(
+            f"parameter_jacobians: chi^2 Hessian has a non-positive eigenvalue: {eigenvalues}")
+    condition_number = eigenvalues[-1] / eigenvalues[0]
+    relative_error = condition_number * jnp.finfo(jnp.float64).eps  # error bound of the solve
+    if relative_error > 1e-8:
+        warnings.warn(f"parameter_jacobians: ill-conditioned chi^2 Hessian (condition number {condition_number:.1e}); "
+                      f"Jacobians accurate to fewer than 8 digits (relative error about {relative_error:.0e})",
+                      stacklevel=3)
+    return scaling @ eigenvectors @ jnp.diag(1 / eigenvalues) @ eigenvectors.T @ scaling
+
+
+def parameter_jacobians(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> list[np.ndarray]:
+    """Return the Jacobian of the fitted ``parameters`` with respect to each argument after ``parameters``,
+    shape (parameters,) + arg.shape, at the chi^2 minimum ``parameters``; ``residual`` must be traceable by JAX.
 
     Raises ``HessianNotPositiveDefiniteError`` if the chi^2 Hessian is not positive definite; warns if it is
     ill-conditioned.
     """
-    hessian, mixed_derivatives = _chi2_second_derivatives(residual, parameters, *args)
-    diagonal = jnp.diag(hessian)
-    if jnp.any(diagonal <= 0):
-        raise HessianNotPositiveDefiniteError(f"parameter_jacobian: chi^2 Hessian has a non-positive diagonal: {diagonal}")
-    scaling = jnp.diag(1 / jnp.sqrt(diagonal))
-    eigenvalues, eigenvectors = jnp.linalg.eigh(scaling @ hessian @ scaling)  # unit diagonal
-    if eigenvalues[0] <= 0:
-        raise HessianNotPositiveDefiniteError(f"parameter_jacobian: chi^2 Hessian has a non-positive eigenvalue: {eigenvalues}")
-    condition_number = eigenvalues[-1] / eigenvalues[0]
-    relative_error = condition_number * jnp.finfo(jnp.float64).eps  # error bound of the solve
-    if relative_error > 1e-8:
-        warnings.warn(f"parameter_jacobian: ill-conditioned chi^2 Hessian (condition number {condition_number:.1e}); "
-                      f"Jacobian accurate to fewer than 8 digits (relative error about {relative_error:.0e})",
-                      stacklevel=2)
-    inverse_hessian = scaling @ eigenvectors @ jnp.diag(1 / eigenvalues) @ eigenvectors.T @ scaling
-    return np.asarray(-inverse_hessian @ mixed_derivatives)
+    hessian, mixed_derivatives = _chi2_second_derivatives(_as_jax_callable(residual), parameters, *args)
+    inverse_hessian = _invert_hessian(hessian)
+    return [np.asarray(jnp.tensordot(-inverse_hessian, mixed_derivative, axes=1)) for mixed_derivative in mixed_derivatives]
 
 
 def model_prediction_variance(t: float, parameters: np.ndarray, covariance: np.ndarray,
