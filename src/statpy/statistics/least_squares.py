@@ -196,9 +196,9 @@ def least_squares_fit(residual: Residual, *variables: Variable, initial_paramete
 
     ``numba_residual`` replaces ``residual`` in ``"migrad"`` and ``"levenberg-marquardt-scipy"`` fits (bind fixed
     arrays with ``functools.partial`` to reuse compiled code). ``minimizer`` selects ``"migrad"``
-    (``migrad_minimize``), ``"levenberg-marquardt-jax"`` (``levenberg_marquardt_jax_minimize``, batched with
-    ``jax.vmap``) or ``"levenberg-marquardt-scipy"`` (``levenberg_marquardt_scipy_minimize``). Fluctuations and
-    external inputs are propagated with ``residual``.
+    (``migrad_minimize``), ``"levenberg-marquardt-jax"`` (``levenberg_marquardt_jax_minimize``, mapped with
+    ``jax.lax.map`` on CPU and ``jax.vmap`` on GPU) or ``"levenberg-marquardt-scipy"``
+    (``levenberg_marquardt_scipy_minimize``). Fluctuations and external inputs are propagated with ``residual``.
     """
     from statpy.variable import Variable
 
@@ -227,9 +227,10 @@ def least_squares_fit(residual: Residual, *variables: Variable, initial_paramete
     if minimizer == "levenberg-marquardt-jax" and numba_residual is not None:
         raise ValueError('least_squares_fit: numba_residual cannot be used with minimizer="levenberg-marquardt-jax"')
 
-    fit_residual = residual if numba_residual is None else numba_residual
-    fit = functools.partial(minimizers[minimizer], fit_residual, tolerance=tolerance, max_calls=max_calls)
-    parameters = np.asarray(fit(*central_values, initial_parameters=initial_parameters), dtype=float)
+    fit_residual = _as_jax_callable(residual) if numba_residual is None else numba_residual
+    minimize = minimizers[minimizer]
+    parameters = np.asarray(minimize(fit_residual, *central_values, initial_parameters=initial_parameters,
+                                     tolerance=tolerance, max_calls=max_calls), dtype=float)
     final_residual = np.asarray(fit_residual(parameters, *central_values), dtype=float)
     chi2_value = float(final_residual @ final_residual)
     if not np.isfinite(chi2_value):
@@ -238,9 +239,13 @@ def least_squares_fit(residual: Residual, *variables: Variable, initial_paramete
     need_jacobians = all(v.fluctuations is not None for v in variables) or any(v.external_inputs for v in variables)
     # () instead of None so derive still warns when only some inputs have fluctuations
     jacobians = parameter_jacobians(residual, parameters, *central_values) if need_jacobians else ()
-    fitted = Variable.derive(functools.partial(fit, initial_parameters=parameters), *variables,
-                             jacobians=jacobians, use_vmap=(minimizer == "levenberg-marquardt-jax"),
-                             central_value=parameters)
+    batch_size = "loop"
+    if minimizer == "levenberg-marquardt-jax":
+        batch_size = 1 if jax.default_backend() == "cpu" else "all"
+    # Flat Partial so _jax_map caches on minimize and the residual kernel instead of a nested wrapper's identity.
+    refit = jax.tree_util.Partial(minimize, fit_residual, initial_parameters=parameters,
+                                  tolerance=tolerance, max_calls=max_calls)
+    fitted = Variable.derive(refit, *variables, jacobians=jacobians, batch_size=batch_size, central_value=parameters)
     if any(r is not None and not np.isfinite(r).all() for r in (
             fitted.replica_central_values, fitted.jackknife_replicates, fitted.bootstrap_replicates)):
         raise ConvergenceError("Levenberg-Marquardt did not converge")
@@ -420,7 +425,7 @@ def levenberg_marquardt_jax_minimize(residual: Residual, *args: np.ndarray | jax
                                      tolerance: float | None = None, max_calls: int | None = None) -> jax.Array:
     """Return the parameters minimizing ``r @ r`` for ``r = residual(parameters, *args)`` with JAX Levenberg-Marquardt,
     starting from ``initial_parameters`` (``tolerance`` sets ``ftol = xtol = gtol``, default ``1e-8``; ``max_calls``
-    defaults to ``100 * len(initial_parameters)``; under ``jax.vmap`` non-converged solves return ``NaN``)."""
+    defaults to ``100 * len(initial_parameters)``; under tracing non-converged solves return ``NaN``)."""
     p0 = jnp.asarray(initial_parameters, dtype=float)
     tol = 1e-8 if tolerance is None else tolerance
     calls = 100 * len(p0) if max_calls is None else max_calls

@@ -144,7 +144,7 @@ def test_effective_mass_matches_wolff_exact_values(numerical):
         step_sizes = [gamma.step_sizes_from_fluctuations(a1.fluctuations), gamma.step_sizes_from_fluctuations(a2.fluctuations)]
         jacobian = gamma.numerical_jacobians(lambda x, y: np.log(x / y), [a1.central_value, a2.central_value],
                                              step_sizes=step_sizes)
-        effective_mass = Variable.derive(lambda x, y: np.log(x / y), a1, a2, jacobians=jacobian, use_vmap=False)
+        effective_mass = Variable.derive(lambda x, y: np.log(x / y), a1, a2, jacobians=jacobian, batch_size="loop")
     else:
         effective_mass = Variable.derive(lambda x, y: jnp.log(x / y), a1, a2)
 
@@ -174,3 +174,36 @@ def test_bias_correction_removes_bias_of_nonlinear_function():
     # 3 sigma of the mean over experiments; the uncorrected mean must miss the exact value 1
     assert abs(corrected.mean() - 1) < 3 * corrected.std() / np.sqrt(num_experiments)
     assert derived.central_value.mean() - 1 > 3 * derived.central_value.std() / np.sqrt(num_experiments)
+
+
+def test_derive_batch_size_modes_agree_and_handle_edge_cases():
+    rng = np.random.default_rng(0)
+    layout = Layout("E", np.arange(7))
+    a = Variable.from_data(rng.uniform(1.0, 2.0, size=(7, 2)), layout)
+    b = Variable.from_data(rng.uniform(1.0, 2.0, size=(7, 2)), layout)
+    ref = Variable.derive(lambda x, y: jnp.log(x / y), a, b, batch_size="all")
+
+    # 1 replica + 7 jackknife = 8 rows: batch_size=3 exercises the remainder path
+    for batch_size in (1, 3, "loop"):
+        got = Variable.derive(lambda x, y: jnp.log(x / y), a, b, batch_size=batch_size)
+        for field in ("central_value", "replica_central_values", "fluctuations", "jackknife_replicates"):
+            np.testing.assert_allclose(getattr(got, field), getattr(ref, field), rtol=1e-12, atol=1e-14)
+
+    # Zero-row replicate arrays (external input)
+    ext = Variable.from_external("e", [1.5, 2.0], np.eye(2))
+    for batch_size in (1, 3):
+        got_ext = Variable.derive(lambda x: x ** 2, ext, batch_size=batch_size)
+        assert got_ext.jackknife_replicates is not None and got_ext.jackknife_replicates.shape == (0, 2)
+
+    # Non-traceable func with int batch_size falls back to the Python loop with a warning
+    with pytest.warns(UserWarning, match="replicates evaluated in a Python loop"):
+        fallback = Variable.derive(lambda x, y: np.log(x / y), a, b, jacobians=None, batch_size=2)
+    assert fallback.jackknife_replicates is not None and ref.jackknife_replicates is not None
+    np.testing.assert_allclose(fallback.jackknife_replicates, ref.jackknife_replicates, rtol=1e-12, atol=1e-14)
+
+
+@pytest.mark.parametrize("bad", [0, -1, True, 1.5, "foo", None])
+def test_derive_invalid_batch_size_raises(bad):
+    v = Variable.from_data(np.ones((4, 2)), Layout("E", np.arange(4)))
+    with pytest.raises(ValueError, match="batch_size"):
+        Variable.derive(lambda x: x, v, batch_size=bad)

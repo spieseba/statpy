@@ -1,3 +1,4 @@
+import functools
 import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -339,24 +340,31 @@ class Variable:
 
     @classmethod
     def derive(cls, func: Callable[..., np.ndarray | jax.Array], *variables: Variable,
-               jacobians: Literal["jax"] | Sequence[np.ndarray] | None = "jax", use_vmap: bool = True,
+               jacobians: Literal["jax"] | Sequence[np.ndarray] | None = "jax",
+               batch_size: int | Literal["all", "loop"] = "all",
                central_value: ArrayLike | None = None) -> Self:
         """Variable for ``func`` of the inputs: central value, replica central values, fluctuations and replicates.
 
         The result has the configurations of all ensembles of the inputs; inputs with the same ensemble must have
         the same configurations of it. On an ensemble an input does not have, the input enters at its central value.
         ``jacobians`` sets how fluctuations are propagated: ``"jax"`` computes the Jacobian, a list supplies it (one
-        array per input, shape output + input), ``None`` propagates none. ``use_vmap`` evaluates the replicates in
-        one jax batch, else in a loop. If jax cannot trace ``func`` (it needs jax.numpy), the loop is used and
-        ``"jax"`` gives no fluctuations. Parts that cannot be propagated are dropped with a warning. External inputs
-        are propagated with the same Jacobian; without it they are kept with ``jacobian=None``. ``central_value``, if
-        given, overrides ``func`` at the central values.
+        array per input, shape output + input), ``None`` propagates none. ``batch_size`` sets how replicates are
+        evaluated: ``"all"`` runs one ``jax.vmap`` batch, a positive int runs ``jax.lax.map`` in chunks (``1`` uses a
+        sequential scan), and ``"loop"`` runs a Python loop. If jax cannot trace ``func`` (it needs jax.numpy), the
+        loop is used and ``"jax"`` gives no fluctuations. Parts that cannot be propagated are dropped with a warning.
+        External inputs are propagated with the same Jacobian; without it they are kept with ``jacobian=None``.
+        ``central_value``, if given, overrides ``func`` at the central values.
         """
         if isinstance(jacobians, str) and jacobians != "jax":
             raise ValueError(f'derive: jacobians must be "jax", a list of arrays or None, not {jacobians!r}')
+        if batch_size not in ("all", "loop") and (
+                isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1):
+            raise ValueError(f'derive: batch_size must be "all", "loop" or a positive int, not {batch_size!r}')
         layout = Layout.merge(*(variable.layout for variable in variables))
         input_central_values = [variable.central_value for variable in variables]
-        compatible = (jacobians == "jax" or use_vmap) and cls._is_jax_compatible(func, input_central_values, use_vmap)
+        jax_replicates = batch_size != "loop"
+        compatible = (jacobians == "jax" or jax_replicates) and cls._is_jax_compatible(
+            func, input_central_values, jax_replicates)
         input_fluctuations = cls._field_on_merged_layout(variables, "fluctuations", layout)
         input_jacobians = None if jacobians == "jax" else jacobians
         has_external_inputs = any(variable.external_inputs for variable in variables)
@@ -375,7 +383,8 @@ class Variable:
             warnings.warn("derive: external inputs not propagated to the jackknife and gamma-method errors",
                           stacklevel=2)
         external_inputs = cls._derive_external_inputs(variables, input_jacobians)
-        replicates = cls._derive_replicates(func, variables, layout, use_vmap and compatible, central_value.shape)
+        replicates = cls._derive_replicates(func, variables, layout, batch_size if compatible else "loop",
+                                            central_value.shape)
         return cls.from_results(layout=layout, central_value=central_value, fluctuations=fluctuations,
                                 external_inputs=external_inputs, **replicates)
 
@@ -402,11 +411,11 @@ class Variable:
 
     @staticmethod
     def _is_jax_compatible(func: Callable[..., np.ndarray | jax.Array], central_values: Sequence[np.ndarray],
-                           vmap: bool) -> bool:
+                           loop_fallback: bool) -> bool:
         try:
             jax.eval_shape(func, *central_values)
         except Exception as error:  # noqa: BLE001 any tracing failure (jax, numpy, numba) means not traceable
-            loop_note = "; replicates evaluated in a Python loop" if vmap else ""
+            loop_note = "; replicates evaluated in a Python loop" if loop_fallback else ""
             warnings.warn(f"derive: func not traceable by jax ({type(error).__name__}){loop_note}", stacklevel=3)
             return False
         else:
@@ -414,7 +423,8 @@ class Variable:
 
     @classmethod
     def _derive_replicates(cls, func: Callable[..., np.ndarray | jax.Array], variables: tuple[Variable, ...],
-                           layout: Layout, compatible: bool, shape: tuple[int, ...]) -> dict[str, np.ndarray]:
+                           layout: Layout, batch_size: int | Literal["all", "loop"],
+                           shape: tuple[int, ...]) -> dict[str, np.ndarray]:
         replicates = {field: cls._field_on_merged_layout(variables, field, layout)
                       for field in ("replica_central_values", "jackknife_replicates", "bootstrap_replicates")}
         dropped = [field for field, values in replicates.items()
@@ -425,8 +435,11 @@ class Variable:
         if not present:
             return {}
         batched_inputs = [np.concatenate(arrays) for arrays in zip(*present.values())]
-        if compatible:
+        if batch_size == "all":
             batched_output = np.asarray(jax.vmap(func)(*batched_inputs))
+        elif isinstance(batch_size, int):
+            jax_func = func if isinstance(func, jax.tree_util.Partial) else jax.tree_util.Partial(func)
+            batched_output = np.asarray(_jax_map(jax_func, tuple(batched_inputs), batch_size=batch_size))
         else:
             # reshape: without rows the list is empty and has no component axes
             batched_output = np.array([func(*row) for row in zip(*batched_inputs)]).reshape(-1, *shape)
@@ -955,6 +968,13 @@ def _setting_text(setting: float | Mapping[str, float] | Mapping[str, int], size
     if omit_default and all(val == default for val in resolved.values()):
         return ""
     return ", ".join(f"{name}: {val}" for name, val in resolved.items())
+
+
+@functools.partial(jax.jit, static_argnames=("batch_size",))
+def _jax_map(func: jax.tree_util.Partial, inputs: tuple[np.ndarray, ...], batch_size: int) -> jax.Array:
+    """Map ``func`` over the rows of ``inputs`` in ``batch_size`` chunks (``1`` uses a plain ``lax.scan``),
+    compiled once per ``Partial.func``, pytree structure, input shapes/dtypes and ``batch_size``."""
+    return jax.lax.map(lambda row: func(*row), inputs, batch_size=None if batch_size == 1 else batch_size)
 
 
 def _row_ensembles(layout: Layout, field: str) -> np.ndarray:
