@@ -414,7 +414,7 @@ class Variable:
                            loop_fallback: bool) -> bool:
         try:
             jax.eval_shape(func, *central_values)
-        except Exception as error:  # noqa: BLE001 any tracing failure (jax, numpy, numba) means not traceable
+        except Exception as error:  # noqa: BLE001 any tracing failure (jax, numpy) means not traceable
             loop_note = "; replicates evaluated in a Python loop" if loop_fallback else ""
             warnings.warn(f"derive: func not traceable by jax ({type(error).__name__}){loop_note}", stacklevel=3)
             return False
@@ -566,20 +566,16 @@ class Variable:
     # ---------------------------------------------------------------------------
 
     def least_squares_fit(self, model: least_squares.Model, fit_range: ArrayLike, initial_parameters: ArrayLike, *,
-                          weight_matrix: ArrayLike, numba_model: least_squares.Model | None = None,
-                          minimizer: least_squares.Minimizer = "migrad",
+                          weight_matrix: ArrayLike, minimizer: least_squares.Minimizer = "levenberg-marquardt-scipy",
                           tolerance: float | None = None, max_calls: int | None = None) -> least_squares.ModelFit:
         """Least-squares fit of the jnp function ``model(fit_range, parameters)`` to the central value at
         ``fit_range`` with symmetric positive-definite ``weight_matrix``, refitting each replica and replicate from the
         central parameters.
 
-        ``numba_model`` speeds up ``"migrad"`` and ``"levenberg-marquardt-scipy"`` fits. ``minimizer`` (``"migrad"``,
-        ``"levenberg-marquardt-jax"`` or ``"levenberg-marquardt-scipy"``), ``tolerance`` and ``max_calls`` are passed
-        to ``least_squares.least_squares_fit``. Fluctuations and external inputs are propagated with ``model``;
-        observations are unused.
+        ``minimizer`` (``"levenberg-marquardt-scipy"``, ``"levenberg-marquardt-jax"`` or ``"migrad"``), ``tolerance``
+        and ``max_calls`` are passed to ``least_squares.least_squares_fit``. Fluctuations and external inputs are
+        propagated with ``model``; observations are unused.
         """
-        if minimizer == "levenberg-marquardt-jax" and numba_model is not None:
-            raise ValueError('least_squares_fit: numba_model cannot be used with minimizer="levenberg-marquardt-jax"')
         if self.central_value.ndim != 1:
             raise ValueError(f"least_squares_fit: variable must be 1-D, got {self.central_value.ndim}-D")
         fit_range = np.asarray(fit_range)
@@ -592,12 +588,9 @@ class Variable:
             raise ValueError(f"least_squares_fit: weight_matrix has shape {weight_matrix.shape}, "
                              f"expected {(len(fit_range), len(fit_range))}")
         residual = least_squares.weighted_residual(model, fit_range, weight_matrix=weight_matrix)
-        numba_residual = (least_squares.weighted_residual(numba_model, fit_range, weight_matrix=weight_matrix)
-                          if numba_model is not None else None)
         without_obs = self if self.observations is None else type(self)(**(vars(self) | {"observations": None}))
         fit = least_squares.least_squares_fit(residual, without_obs[fit_range], initial_parameters=initial_parameters,
-                                              numba_residual=numba_residual, minimizer=minimizer,
-                                              tolerance=tolerance, max_calls=max_calls)
+                                              minimizer=minimizer, tolerance=tolerance, max_calls=max_calls)
         return least_squares.ModelFit(fit.parameters, fit.chi2, fit.dof, fit.residual, fit.variables,
                                       model, fit_range, weight_matrix, self)
 

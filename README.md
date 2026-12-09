@@ -8,7 +8,7 @@ statpy is a Python library for statistical analysis, error propagation and autoc
 - Built on [NumPy](https://numpy.org) and [JAX](https://github.com/jax-ml/jax):
   - Data storage and core statistical calculations with NumPy
   - Function transformations with JAX: automatic differentiation (autodiff) for gamma-method error propagation, vectorized evaluation of jackknife and bootstrap replicates (`vmap`), and just-in-time compilation (`jit`)
-- Nonlinear least-squares fits with error propagation by all three methods, optionally with numba-compiled models
+- Nonlinear least-squares fits with error propagation by all three methods
 - Quantities that combine multiple independent ensembles and external inputs: autocorrelations and errors are estimated per ensemble, with an error budget of the contributions of each ensemble and external input
 - Delayed binning (Spiegel, Lehner, [Phys. Rev. D 111](https://doi.org/10.1103/mj3d-yq87)): jackknife errors of derived quantities at any bin size, without repeating the analysis
 

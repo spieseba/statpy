@@ -1,6 +1,5 @@
 """Correlator analysis: averaging, effective observables, fit setup and model factories."""
 import statpy.qcd.correlator.models
-import statpy.qcd.correlator.numba_models
 from statpy.qcd.correlator.averaging import (
     meson_fold_correlator,
     obc_fold_effective_mass,
