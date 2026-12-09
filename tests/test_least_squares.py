@@ -1,4 +1,4 @@
-"""Least-squares fit tests for Migrad and JAX Levenberg-Marquardt."""
+"""Least-squares fit tests for Migrad and Levenberg-Marquardt (JAX and SciPy)."""
 
 import jax.numpy as jnp
 import numpy as np
@@ -6,7 +6,7 @@ import pytest
 from numba import njit
 from scipy.linalg import block_diag
 
-from statpy.qcd.correlator import models
+from statpy.qcd.correlator import models, numba_models
 from statpy.simulation import ar1
 from statpy.statistics import bootstrap, least_squares
 from statpy.variable import Layout, Variable
@@ -29,7 +29,9 @@ def _jnp_model(t, p):
 _MINIMIZER_CASES = [
     pytest.param("migrad", None, id="migrad"),
     pytest.param("migrad", _model, id="migrad-numba"),
-    pytest.param("levenberg-marquardt", None, id="levenberg-marquardt"),
+    pytest.param("levenberg-marquardt-jax", None, id="levenberg-marquardt-jax"),
+    pytest.param("levenberg-marquardt-scipy", None, id="levenberg-marquardt-scipy"),
+    pytest.param("levenberg-marquardt-scipy", _model, id="levenberg-marquardt-scipy-numba"),
 ]
 
 
@@ -83,7 +85,7 @@ def test_correlated_fit_satisfies_normal_equations_and_quadratic_form(minimizer,
     np.testing.assert_allclose(fit.chi2, float(delta @ weight_matrix @ delta), rtol=1e-12)
 
 
-@pytest.mark.parametrize("minimizer", ["migrad", "levenberg-marquardt"])
+@pytest.mark.parametrize("minimizer", ["migrad", "levenberg-marquardt-jax", "levenberg-marquardt-scipy"])
 def test_fit_fluctuations_match_exact_error_and_tau_int(minimizer):
     # Model plus chains as in Wolff eq. 71: y(t) = G(t) + c(t) (nu_shared + nu_t), fitted on part of the data
     tau_shared, tau_own, num_configurations = 4.0, 8.0, 16000
@@ -111,8 +113,14 @@ def test_fit_fluctuations_match_exact_error_and_tau_int(minimizer):
     assert np.all(np.abs(result.error - error) < 3 * result.error_of_error)
 
 
-@pytest.mark.parametrize("minimizer", ["migrad", "levenberg-marquardt"])
-def test_multi_variable_linear_fit_matches_gls(minimizer):
+@pytest.mark.parametrize(("minimizer", "use_numba"), [
+    ("migrad", False),
+    ("migrad", True),
+    ("levenberg-marquardt-jax", False),
+    ("levenberg-marquardt-scipy", False),
+    ("levenberg-marquardt-scipy", True),
+])
+def test_multi_variable_linear_fit_matches_gls(minimizer, use_numba):
     """Linear fit across two Variables on different ensembles matches p_hat = K z, Cov(p_hat) = K C K^T,
     and chi2_exp = dof at W = C^-1."""
     rng = np.random.default_rng(7)
@@ -128,8 +136,10 @@ def test_multi_variable_linear_fit_matches_gls(minimizer):
     U = least_squares.weight_cholesky(W)
     K = np.linalg.solve(X.T @ W @ X, X.T @ W)
 
+    numba_residual = njit(lambda p, a, b: U @ (X @ p - np.concatenate((a, b)))) if use_numba else None
     fit = least_squares.least_squares_fit(lambda p, a, b: U @ (X @ p - jnp.concatenate([a, b])),
-                                          y1, y2, initial_parameters=[0.0, 0.0], minimizer=minimizer, tolerance=1e-8)
+                                          y1, y2, initial_parameters=[0.0, 0.0], minimizer=minimizer,
+                                          numba_residual=numba_residual, tolerance=1e-8)
 
     z = np.concatenate([y1.central_value, y2.central_value])
     np.testing.assert_allclose(fit.parameters.central_value, K @ z, rtol=1e-6)
@@ -141,11 +151,11 @@ def test_multi_variable_linear_fit_matches_gls(minimizer):
     np.testing.assert_allclose(fit.goodness_of_fit("jackknife").chi2_exp, fit.dof, rtol=1e-12)
 
 
-@pytest.mark.parametrize(("model", "true_p", "initial_p", "fit_range"), [
-    (models.cosh(32), [1.4, 0.32], [1.1, 0.26], np.arange(3, 15)),
-    (models.double_cosh(32), [1.4, 0.30, 0.9, 0.75], [1.2, 0.27, 0.75, 0.68], np.arange(1, 15)),
+@pytest.mark.parametrize(("model", "numba_model", "true_p", "initial_p", "fit_range"), [
+    (models.cosh(32), numba_models.cosh(32), [1.4, 0.32], [1.1, 0.26], np.arange(3, 15)),
+    (models.double_cosh(32), numba_models.double_cosh(32), [1.4, 0.30, 0.9, 0.75], [1.2, 0.27, 0.75, 0.68], np.arange(1, 15)),
 ])
-def test_correlator_fits_agree_between_levenberg_marquardt_and_migrad(model, true_p, initial_p, fit_range):
+def test_correlator_fits_agree_across_minimizers(model, numba_model, true_p, initial_p, fit_range):
     rng = np.random.default_rng(11)
     n_cfg, t = 80, np.arange(17)
     signal = np.asarray(model(t, np.asarray(true_p)))
@@ -156,10 +166,14 @@ def test_correlator_fits_agree_between_levenberg_marquardt_and_migrad(model, tru
     assert W is not None
 
     fit_migrad = v.least_squares_fit(model, fit_range, initial_p, weight_matrix=W, tolerance=1e-8)
-    fit_lm = v.least_squares_fit(model, fit_range, initial_p, weight_matrix=W, minimizer="levenberg-marquardt")
-    np.testing.assert_allclose(fit_lm.chi2, fit_migrad.chi2, rtol=1e-6)
-    for field in ("central_value", "replica_central_values", "fluctuations",
-                  "jackknife_replicates", "bootstrap_replicates"):
-        np.testing.assert_allclose(getattr(fit_lm.parameters, field), getattr(fit_migrad.parameters, field),
-                                   rtol=1e-5, atol=1e-8)
+    for minimizer, nb_model in (("levenberg-marquardt-jax", None),
+                                ("levenberg-marquardt-scipy", None),
+                                ("levenberg-marquardt-scipy", numba_model)):
+        fit_lm = v.least_squares_fit(model, fit_range, initial_p, weight_matrix=W, minimizer=minimizer,
+                                     numba_model=nb_model)
+        np.testing.assert_allclose(fit_lm.chi2, fit_migrad.chi2, rtol=1e-6)
+        for field in ("central_value", "replica_central_values", "fluctuations",
+                      "jackknife_replicates", "bootstrap_replicates"):
+            np.testing.assert_allclose(getattr(fit_lm.parameters, field), getattr(fit_migrad.parameters, field),
+                                       rtol=1e-5, atol=1e-8)
 

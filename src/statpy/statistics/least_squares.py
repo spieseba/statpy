@@ -1,4 +1,4 @@
-"""Least-squares fits minimized with Migrad (iminuit) or Levenberg-Marquardt (JAX)."""
+"""Least-squares fits minimized with Migrad (iminuit) or Levenberg-Marquardt (JAX or SciPy)."""
 
 import functools
 import warnings
@@ -16,6 +16,7 @@ from numpy.typing import ArrayLike, NDArray
 from scipy import stats
 from scipy.integrate import quad
 from scipy.linalg import cho_factor, cho_solve, cholesky
+from scipy.optimize import least_squares as scipy_least_squares
 
 from statpy import log
 from statpy._plot import legend_above, style_axes
@@ -30,6 +31,7 @@ if TYPE_CHECKING:
 
 Model = Callable[[np.ndarray, np.ndarray], np.ndarray | jax.Array]
 Residual = Callable[..., np.ndarray | jax.Array]
+Minimizer = Literal["migrad", "levenberg-marquardt-jax", "levenberg-marquardt-scipy"]
 
 
 class ConvergenceError(Exception):
@@ -187,16 +189,16 @@ class ModelFit(LeastSquaresFit):
 # ---------------------------------------------------------------------------
 
 def least_squares_fit(residual: Residual, *variables: Variable, initial_parameters: ArrayLike,
-                      minimizer: Literal["migrad", "levenberg-marquardt"] = "migrad",
-                      numba_residual: Residual | None = None, tolerance: float | None = None,
-                      max_calls: int | None = None) -> LeastSquaresFit:
+                      numba_residual: Residual | None = None, minimizer: Minimizer = "migrad",
+                      tolerance: float | None = None, max_calls: int | None = None) -> LeastSquaresFit:
     """Least-squares fit of the 1-D jnp function ``r = residual(parameters, *xs)``, minimizing ``r @ r`` at the
     central values of ``variables`` and refitting each replica and replicate from the central parameters.
 
-    ``minimizer`` selects ``"migrad"`` (``migrad_minimize``) or ``"levenberg-marquardt"``
-    (``levenberg_marquardt_minimize``, batched with ``jax.vmap``). ``numba_residual`` replaces ``residual`` in
-    ``"migrad"`` fits (bind fixed arrays with ``functools.partial`` to reuse compiled code). Fluctuations and external
-    inputs are propagated with ``residual``.
+    ``numba_residual`` replaces ``residual`` in ``"migrad"`` and ``"levenberg-marquardt-scipy"`` fits (bind fixed
+    arrays with ``functools.partial`` to reuse compiled code). ``minimizer`` selects ``"migrad"``
+    (``migrad_minimize``), ``"levenberg-marquardt-jax"`` (``levenberg_marquardt_jax_minimize``, batched with
+    ``jax.vmap``) or ``"levenberg-marquardt-scipy"`` (``levenberg_marquardt_scipy_minimize``). Fluctuations and
+    external inputs are propagated with ``residual``.
     """
     from statpy.variable import Variable
 
@@ -214,20 +216,22 @@ def least_squares_fit(residual: Residual, *variables: Variable, initial_paramete
         raise ValueError(f"least_squares_fit: {len(initial_residual)} residuals for "
                          f"{len(initial_parameters)} parameters, dof = {dof}")
 
-    chi2_function = chi2(residual if numba_residual is None else numba_residual)
-    if minimizer == "migrad":
-        grad = (lambda p, *xs: chi2_gradient(residual, p, *xs)) if numba_residual is None else None
-        fit = functools.partial(migrad_minimize, lambda p, *xs: float(chi2_function(p, *xs)),
-                                tolerance=tolerance, max_calls=max_calls, objective_gradient=grad)
-    elif minimizer == "levenberg-marquardt":
-        if numba_residual is not None:
-            raise ValueError('least_squares_fit: numba_residual cannot be used with minimizer="levenberg-marquardt"')
-        fit = functools.partial(levenberg_marquardt_minimize, residual, tolerance=tolerance, max_calls=max_calls)
-    else:
-        raise ValueError(f'least_squares_fit: minimizer must be "migrad" or "levenberg-marquardt", got {minimizer!r}')
+    minimizers: dict[str, Callable[..., np.ndarray | jax.Array]] = {
+        "migrad": migrad_minimize,
+        "levenberg-marquardt-scipy": levenberg_marquardt_scipy_minimize,
+        "levenberg-marquardt-jax": levenberg_marquardt_jax_minimize,
+    }
+    if minimizer not in minimizers:
+        raise ValueError('least_squares_fit: minimizer must be "migrad", "levenberg-marquardt-jax" or '
+                         f'"levenberg-marquardt-scipy", got {minimizer!r}')
+    if minimizer == "levenberg-marquardt-jax" and numba_residual is not None:
+        raise ValueError('least_squares_fit: numba_residual cannot be used with minimizer="levenberg-marquardt-jax"')
 
+    fit_residual = residual if numba_residual is None else numba_residual
+    fit = functools.partial(minimizers[minimizer], fit_residual, tolerance=tolerance, max_calls=max_calls)
     parameters = np.asarray(fit(*central_values, initial_parameters=initial_parameters), dtype=float)
-    chi2_value = float(chi2_function(parameters, *central_values))
+    final_residual = np.asarray(fit_residual(parameters, *central_values), dtype=float)
+    chi2_value = float(final_residual @ final_residual)
     if not np.isfinite(chi2_value):
         raise ConvergenceError(f"least_squares_fit: non-finite chi^2 = {chi2_value}")
 
@@ -235,7 +239,7 @@ def least_squares_fit(residual: Residual, *variables: Variable, initial_paramete
     # () instead of None so derive still warns when only some inputs have fluctuations
     jacobians = parameter_jacobians(residual, parameters, *central_values) if need_jacobians else ()
     fitted = Variable.derive(functools.partial(fit, initial_parameters=parameters), *variables,
-                             jacobians=jacobians, use_vmap=(minimizer == "levenberg-marquardt"),
+                             jacobians=jacobians, use_vmap=(minimizer == "levenberg-marquardt-jax"),
                              central_value=parameters)
     if any(r is not None and not np.isfinite(r).all() for r in (
             fitted.replica_central_values, fitted.jackknife_replicates, fitted.bootstrap_replicates)):
@@ -282,37 +286,55 @@ def weight_cholesky(weight_matrix: ArrayLike) -> np.ndarray:
         raise ValueError("weight_cholesky: weight_matrix must be positive definite") from None
 
 
-# ---------------------------------------------------------------------------
-# Minimization
-# ---------------------------------------------------------------------------
-
 def weighted_residual(model: Model, x: ArrayLike, *, weight_matrix: ArrayLike) -> Residual:
     """Return ``residual(parameters, y) = weight_cholesky @ (model(x, parameters) - y)``,
     compiled with numba for a numba ``model``."""
     return functools.partial(_weighted_kernel(model), np.asarray(x), weight_cholesky(weight_matrix))
 
 
-def chi2(residual: Residual) -> Callable[..., np.ndarray | jax.Array]:
-    """Return ``chi2(parameters, *args) = r @ r`` with ``r = residual(parameters, *args)``; compiled with numba for
-    a numba ``residual``, otherwise with ``jax.jit``."""
-    if isinstance(residual, functools.partial):
-        # Compile r @ r once on the underlying function and re-bind the fixed arguments
-        return functools.partial(_chi2_kernel(residual.func), *residual.args, **residual.keywords)
-    return _chi2_kernel(residual)
+# One kernel per model, compiled once: weighted_residual binds x and weight_chol as arguments via partial.
+@functools.cache
+def _weighted_kernel(model: Model) -> Residual:
+    def kernel(x: np.ndarray, weight_chol: np.ndarray, parameters: np.ndarray,
+               y: np.ndarray) -> np.ndarray | jax.Array:
+        return weight_chol @ (model(x, parameters) - y)
+    return njit(kernel) if isinstance(model, CPUDispatcher) else kernel
 
 
-def chi2_gradient(residual: Residual, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
-    """Return d chi2 / dp, shape (parameters,), compiled once per residual function and input shapes."""
-    return _chi2_gradient(_as_jax_callable(residual), parameters, *args)
+# ---------------------------------------------------------------------------
+# Minimization
+# ---------------------------------------------------------------------------
+
+# --- Residual adapters ---
+# The helpers below take weighted_residual's partial apart and use the kernel inside it.
+
+def _is_numba(residual: Residual) -> bool:
+    func = residual.func if isinstance(residual, functools.partial) else residual
+    return isinstance(func, CPUDispatcher)
 
 
-def migrad_minimize(objective: Callable[..., float], *args: np.ndarray, initial_parameters: np.ndarray,
-                    tolerance: float | None = None, max_calls: int | None = None,
-                    objective_gradient: Callable[..., np.ndarray | jax.Array] | None = None) -> np.ndarray:
-    """Return the parameters minimizing the scalar ``objective(parameters, *args)`` with Migrad, starting from
-    ``initial_parameters`` (``tolerance`` defaults to ``1e-4``)."""
-    grad = (lambda parameters: objective_gradient(parameters, *args)) if objective_gradient is not None else None
-    minuit = Minuit(lambda parameters: objective(parameters, *args), initial_parameters, grad=grad)  # pyrefly: ignore[bad-argument-type]  # iminuit types fcn with float arguments only
+def _as_jax_callable(func: Residual) -> jax.tree_util.Partial:
+    """Convert ``func`` (or ``functools.partial``) to ``jax.tree_util.Partial``: ``@jax.jit`` caches on the
+    underlying function and passes any bound arrays dynamically without differentiating them."""
+    if isinstance(func, jax.tree_util.Partial):
+        return func
+    if isinstance(func, functools.partial):
+        return jax.tree_util.Partial(func.func, *func.args, **func.keywords)
+    return jax.tree_util.Partial(func)
+
+
+# --- Migrad ---
+
+def migrad_minimize(residual: Residual, *args: np.ndarray, initial_parameters: ArrayLike,
+                    tolerance: float | None = None, max_calls: int | None = None) -> np.ndarray:
+    """Return the parameters minimizing ``r @ r`` for ``r = residual(parameters, *args)`` with Migrad, starting from
+    ``initial_parameters`` (``tolerance`` defaults to ``1e-4``; a numba ``residual`` uses Migrad's finite-difference
+    gradient, otherwise ``jax.grad``)."""
+    p0 = np.asarray(initial_parameters, dtype=float)
+    jax_residual = None if _is_numba(residual) else _as_jax_callable(residual)
+    chi2_fn = _numba_chi2(residual) if jax_residual is None else functools.partial(_chi2, jax_residual)
+    grad = None if jax_residual is None else (lambda p: _chi2_gradient(jax_residual, p, *args))
+    minuit = Minuit(lambda p: float(chi2_fn(p, *args)), p0, grad=grad)  # pyrefly: ignore[bad-argument-type]  # iminuit types fcn with float arguments only
     minuit.tol = 1e-4 if tolerance is None else tolerance
     minuit.migrad(ncall=max_calls)
     if not minuit.valid:
@@ -323,9 +345,80 @@ def migrad_minimize(objective: Callable[..., float], *args: np.ndarray, initial_
     return parameters
 
 
-def levenberg_marquardt_minimize(residual: Residual, *args: np.ndarray | jax.Array, initial_parameters: ArrayLike,
-                                 tolerance: float | None = None, max_calls: int | None = None) -> jax.Array:
-    """Return the parameters minimizing ``r @ r`` for ``r = residual(parameters, *args)`` with Levenberg-Marquardt,
+def _numba_chi2(residual: Residual) -> Callable[..., np.ndarray | jax.Array]:
+    """Return ``r @ r`` as one numba function; numba cannot call a partial, so unwrap it,
+    compile on the kernel and rebind the arrays."""
+    if isinstance(residual, functools.partial):
+        return functools.partial(_numba_chi2_kernel(residual.func), *residual.args, **residual.keywords)
+    return _numba_chi2_kernel(residual)
+
+
+# Cache keyed on the kernel, not the per-fit partial: compiles once per model; bounded so per-fit closures do not pile up.
+@functools.lru_cache(maxsize=128)
+def _numba_chi2_kernel(func: Residual) -> Callable[..., np.ndarray | jax.Array]:
+    @njit
+    def residual_chi2(*args: np.ndarray) -> np.ndarray | jax.Array:
+        r = func(*args)
+        return r @ r
+    return residual_chi2
+
+
+@jax.jit
+def _chi2(residual: jax.tree_util.Partial, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
+    """``r @ r`` for a JAX-pytree ``residual``, compiled once per underlying function and array shapes."""
+    r = residual(parameters, *args)
+    return r @ r
+
+
+@jax.jit
+def _chi2_gradient(residual: jax.tree_util.Partial, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
+    """``d(r @ r)/dp`` for a JAX-pytree ``residual``, compiled once per underlying function and array shapes."""
+    return jax.grad(lambda p, *xs: _chi2(residual, p, *xs))(parameters, *args)
+
+
+# --- SciPy Levenberg-Marquardt ---
+
+def levenberg_marquardt_scipy_minimize(residual: Residual, *args: np.ndarray, initial_parameters: ArrayLike,
+                                       tolerance: float | None = None, max_calls: int | None = None) -> np.ndarray:
+    """Return the parameters minimizing ``r @ r`` for ``r = residual(parameters, *args)`` with SciPy Levenberg-Marquardt,
+    starting from ``initial_parameters`` (``tolerance`` sets ``ftol = xtol = gtol``, default ``1e-8``; ``max_calls``
+    defaults to ``100 * len(initial_parameters)``; a numba ``residual`` uses ``"2-point"`` finite-difference Jacobians,
+    otherwise ``jax.jacfwd``)."""
+    p0 = np.asarray(initial_parameters, dtype=float)
+    tol = 1e-8 if tolerance is None else tolerance
+    calls = 100 * len(p0) if max_calls is None else max_calls
+    jax_residual = None if _is_numba(residual) else _as_jax_callable(residual)
+    res_fn = residual if jax_residual is None else functools.partial(_residual, jax_residual)
+    jac = ("2-point" if jax_residual is None
+           else (lambda p, *xs: np.asarray(_residual_jacobian(jax_residual, p, *xs), dtype=float)))
+    result = scipy_least_squares(
+        lambda p, *xs: np.asarray(res_fn(p, *xs), dtype=float), p0, jac=jac,
+        method="lm", ftol=tol, xtol=tol, gtol=tol, max_nfev=calls, x_scale="jac", args=args,
+    )
+    parameters = np.asarray(result.x, dtype=float)
+    if not result.success or not np.isfinite(parameters).all() or not np.isfinite(result.optimality):
+        raise ConvergenceError("Levenberg-Marquardt did not converge")
+    return parameters
+
+
+@jax.jit
+def _residual(residual: jax.tree_util.Partial, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
+    """``residual(parameters, *args)`` for a JAX-pytree ``residual``, compiled once per underlying function and array
+    shapes."""
+    return jnp.asarray(residual(parameters, *args))
+
+
+@jax.jit
+def _residual_jacobian(residual: jax.tree_util.Partial, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
+    """``d residual / dp`` for a JAX-pytree ``residual``, compiled once per underlying function and array shapes."""
+    return jax.jacfwd(residual)(parameters, *args)
+
+
+# --- JAX Levenberg-Marquardt ---
+
+def levenberg_marquardt_jax_minimize(residual: Residual, *args: np.ndarray | jax.Array, initial_parameters: ArrayLike,
+                                     tolerance: float | None = None, max_calls: int | None = None) -> jax.Array:
+    """Return the parameters minimizing ``r @ r`` for ``r = residual(parameters, *args)`` with JAX Levenberg-Marquardt,
     starting from ``initial_parameters`` (``tolerance`` sets ``ftol = xtol = gtol``, default ``1e-8``; ``max_calls``
     defaults to ``100 * len(initial_parameters)``; under ``jax.vmap`` non-converged solves return ``NaN``)."""
     p0 = jnp.asarray(initial_parameters, dtype=float)
@@ -337,34 +430,6 @@ def levenberg_marquardt_minimize(residual: Residual, *args: np.ndarray | jax.Arr
     return parameters
 
 
-# Fixed arrays (x, weight_chol) come first so weighted_residual can bind them with functools.partial
-# while compiling one kernel per model.
-@functools.cache
-def _weighted_kernel(model: Model) -> Residual:
-    def kernel(x: np.ndarray, weight_chol: np.ndarray, parameters: np.ndarray,
-               y: np.ndarray) -> np.ndarray | jax.Array:
-        return weight_chol @ (model(x, parameters) - y)
-    return njit(kernel) if isinstance(model, CPUDispatcher) else kernel
-
-
-# Bounded cache so repeated one-off closures do not accumulate in memory.
-@functools.lru_cache(maxsize=128)
-def _chi2_kernel(func: Residual) -> Callable[..., np.ndarray | jax.Array]:
-    def residual_chi2(*args: np.ndarray) -> np.ndarray | jax.Array:
-        r = func(*args)
-        return r @ r
-    return njit(residual_chi2) if isinstance(func, CPUDispatcher) else jax.jit(residual_chi2)
-
-
-@jax.jit
-def _chi2_gradient(residual: jax.tree_util.Partial, parameters: np.ndarray, *args: np.ndarray) -> jax.Array:
-    """d(r @ r)/dp for a JAX-pytree ``residual``, compiled once per underlying function and array shapes."""
-    def residual_chi2(p: np.ndarray, *xs: np.ndarray) -> np.ndarray | jax.Array:
-        r = residual(p, *xs)
-        return r @ r
-    return jax.grad(residual_chi2)(parameters, *args)
-
-
 @jax.jit
 def _levenberg_marquardt(residual: jax.tree_util.Partial, initial_parameters: jax.Array, tolerance: float,
                          max_calls: int, *args: np.ndarray | jax.Array) -> jax.Array:
@@ -373,16 +438,6 @@ def _levenberg_marquardt(residual: jax.tree_util.Partial, initial_parameters: ja
     result = levenberg_marquardt(lambda p: residual(p, *args), initial_parameters,
                                  ftol=tolerance, xtol=tolerance, gtol=tolerance, max_nfev=max_calls)
     return jnp.where(result.success, result.x, jnp.nan)
-
-
-def _as_jax_callable(func: Residual) -> jax.tree_util.Partial:
-    """Convert ``func`` (or ``functools.partial``) to ``jax.tree_util.Partial``: ``@jax.jit`` caches on the
-    underlying function and passes any bound arrays dynamically without differentiating them."""
-    if isinstance(func, jax.tree_util.Partial):
-        return func
-    if isinstance(func, functools.partial):
-        return jax.tree_util.Partial(func.func, *func.args, **func.keywords)
-    return jax.tree_util.Partial(func)
 
 
 # ---------------------------------------------------------------------------

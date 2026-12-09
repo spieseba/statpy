@@ -553,20 +553,20 @@ class Variable:
     # ---------------------------------------------------------------------------
 
     def least_squares_fit(self, model: least_squares.Model, fit_range: ArrayLike, initial_parameters: ArrayLike, *,
-                          weight_matrix: ArrayLike,
-                          minimizer: Literal["migrad", "levenberg-marquardt"] = "migrad",
-                          numba_model: least_squares.Model | None = None,
+                          weight_matrix: ArrayLike, numba_model: least_squares.Model | None = None,
+                          minimizer: least_squares.Minimizer = "migrad",
                           tolerance: float | None = None, max_calls: int | None = None) -> least_squares.ModelFit:
         """Least-squares fit of the jnp function ``model(fit_range, parameters)`` to the central value at
         ``fit_range`` with symmetric positive-definite ``weight_matrix``, refitting each replica and replicate from the
         central parameters.
 
-        ``minimizer`` (``"migrad"`` or ``"levenberg-marquardt"``), ``tolerance`` and ``max_calls`` are passed to
-        ``least_squares.least_squares_fit``; ``numba_model`` speeds up ``"migrad"`` fits. Fluctuations and external
-        inputs are propagated with ``model``; observations are unused.
+        ``numba_model`` speeds up ``"migrad"`` and ``"levenberg-marquardt-scipy"`` fits. ``minimizer`` (``"migrad"``,
+        ``"levenberg-marquardt-jax"`` or ``"levenberg-marquardt-scipy"``), ``tolerance`` and ``max_calls`` are passed
+        to ``least_squares.least_squares_fit``. Fluctuations and external inputs are propagated with ``model``;
+        observations are unused.
         """
-        if minimizer == "levenberg-marquardt" and numba_model is not None:
-            raise ValueError('least_squares_fit: numba_model cannot be used with minimizer="levenberg-marquardt"')
+        if minimizer == "levenberg-marquardt-jax" and numba_model is not None:
+            raise ValueError('least_squares_fit: numba_model cannot be used with minimizer="levenberg-marquardt-jax"')
         if self.central_value.ndim != 1:
             raise ValueError(f"least_squares_fit: variable must be 1-D, got {self.central_value.ndim}-D")
         fit_range = np.asarray(fit_range)
@@ -583,7 +583,7 @@ class Variable:
                           if numba_model is not None else None)
         without_obs = self if self.observations is None else type(self)(**(vars(self) | {"observations": None}))
         fit = least_squares.least_squares_fit(residual, without_obs[fit_range], initial_parameters=initial_parameters,
-                                              minimizer=minimizer, numba_residual=numba_residual,
+                                              numba_residual=numba_residual, minimizer=minimizer,
                                               tolerance=tolerance, max_calls=max_calls)
         return least_squares.ModelFit(fit.parameters, fit.chi2, fit.dof, fit.residual, fit.variables,
                                       model, fit_range, weight_matrix, self)
