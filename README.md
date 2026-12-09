@@ -23,6 +23,8 @@ uv add /absolute/path/to/statpy             # add --editable for an editable ins
 uv run python -c "import statpy; print(statpy.__file__)"
 ```
 
+Minor releases (`2.x`) may break the API and the HDF5 `Database` format.
+
 ## Examples
 
 ### Example 1: a single Markov chain
