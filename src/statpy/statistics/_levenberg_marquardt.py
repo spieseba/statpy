@@ -264,7 +264,10 @@ def levenberg_marquardt(
             denom = dirder + 0.5 * actred
             temp_neg = jnp.where(denom != 0, 0.5 * dirder / jnp.where(denom != 0, denom, 1.0), 0.1)
             temp = jnp.where(actred >= 0, jnp.asarray(0.5, dtype=dtype), temp_neg)
-            temp = jnp.where((~trial_finite) | (0.1 * fnorm1 >= s.fnorm) | (temp < 0.1), jnp.asarray(0.1, dtype=dtype), temp)
+            # MINPACK enorm returns NaN for any NaN or for two or more infs (inf / inf); NaN skips the 0.1 shrink.
+            minpack_nan = jnp.any(jnp.isnan(f_trial)) | (jnp.sum(jnp.isinf(f_trial)) >= 2)
+            big_increase = (~minpack_nan) & (0.1 * jnp.where(minpack_nan, 0.0, fnorm1) >= s.fnorm)
+            temp = jnp.where(big_increase | (temp < 0.1), jnp.asarray(0.1, dtype=dtype), temp)
 
             shrunk = ratio <= 0.25
             do_expand = (lm_par == 0) | (ratio >= 0.75)
