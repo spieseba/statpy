@@ -35,6 +35,8 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["scipy_reference: slow trajectory comparison with SciPy; run with -m scipy_reference"]
+addopts = "-m 'not scipy_reference'"
 
 [tool.ruff.lint.per-file-ignores]
 "**/__init__.py" = ["F401"]

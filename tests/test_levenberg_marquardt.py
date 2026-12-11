@@ -17,6 +17,7 @@ def _scipy_lm(residual, x0, **kwargs):
         np.asarray(x0, dtype=float),
         jac=lambda x: np.asarray(jac(x), dtype=float),
         method="lm",
+        x_scale="jac",
         **kwargs,
     )
 
