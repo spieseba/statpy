@@ -1,3 +1,5 @@
+import importlib.metadata
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -18,18 +20,22 @@ from statpy.variable import Layout, Variable
 
 
 def _commit_hash() -> str | None:
-    """Best-effort git commit hash of the statpy checkout this module lives in.
-
-    ``-dirty`` is appended if tracked files differ from the commit. Returns ``None`` for non-git
-    installs (e.g. release wheels).
-    """
-    cwd = Path(__file__).resolve().parent
+    """Best-effort git commit hash of statpy (with ``-dirty`` for modified checkouts), or ``None``."""
+    repo = Path(__file__).resolve().parents[2]
+    if (repo / ".git").exists():
+        try:
+            commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, stderr=subprocess.DEVNULL)
+            dirty = subprocess.call(["git", "diff", "--quiet", "HEAD"], cwd=repo, stderr=subprocess.DEVNULL) != 0
+            return commit.decode().strip() + ("-dirty" if dirty else "")
+        except (OSError, subprocess.CalledProcessError):
+            return None
     try:
-        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=cwd, stderr=subprocess.DEVNULL)
-        dirty = subprocess.call(['git', 'diff', '--quiet', 'HEAD'], cwd=cwd, stderr=subprocess.DEVNULL) != 0
-    except (OSError, subprocess.CalledProcessError):
+        direct_url = importlib.metadata.distribution("statpy").read_text("direct_url.json")
+    except importlib.metadata.PackageNotFoundError:
         return None
-    return commit.decode().strip() + ("-dirty" if dirty else "")
+    if direct_url is None:
+        return None
+    return json.loads(direct_url).get("vcs_info", {}).get("commit_id")
 
 
 __commit__ = _commit_hash()
