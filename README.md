@@ -11,6 +11,7 @@ statpy is a Python library for statistical analysis, error propagation and autoc
 - Nonlinear least-squares fits with error propagation by all three methods
 - Quantities that combine multiple independent ensembles and external inputs: autocorrelations and errors are estimated per ensemble, with an error budget of the contributions of each ensemble and external input
 - Delayed binning (Spiegel, Lehner, [Phys. Rev. D 111](https://doi.org/10.1103/mj3d-yq87)): jackknife errors of derived quantities at any bin size, without repeating the analysis
+- HDF5 storage (`Database`): save and load quantities with their full error-propagation data and provenance (ensemble layout and `statpy` commit)
 
 statpy enables JAX's 64-bit mode on import.
 
@@ -19,8 +20,8 @@ statpy enables JAX's 64-bit mode on import.
 Requires Python >= 3.14 and [uv](https://docs.astral.sh/uv/getting-started/). From your project directory:
 
 ```bash
-uv add /absolute/path/to/statpy             # add --editable for an editable installation of statpy
-uv run python -c "import statpy; print(statpy.__file__)"
+uv add git+https://github.com/spieseba/statpy --tag v2.1.0  # omit tag for the latest commit
+uv run python -c "import statpy"
 ```
 
 Minor releases (`2.x`) may break the API and the HDF5 `Database` format.
